@@ -4,6 +4,8 @@ import pytest
 from tilelang import tvm
 from tilelang.ascend import language as T
 
+from testing.ascend._ir import nodes
+from testing.ascend.language.pto.test_pto_parallel_gather_scatter import binding_values, lower_case
 from testing.ascend.language.pto.test_pto_parallel_vectorize_structure import _collect, _lower_capture, _verify_boundary_capture, _vmi_calls
 
 pytestmark = pytest.mark.pto
@@ -133,9 +135,19 @@ def test_parallel_view_stride(use):
 
     if use == "integer":
         _lower_capture(main)
+    elif use == "lane":
+        mod, _ = _lower_capture(main)
+        ops = _vmi_calls(mod)
+        (scatter,) = ops["tl.vmi.vscatter"]
+        (offset,) = _collect(mod, lambda node: isinstance(node, tvm.tirx.Bind) and node.var.same_as(scatter.args[3]))
+        (multiply,) = ops["tl.vmi.vmul"]
+        assert offset.value.same_as(multiply)
+        operands = _collect(mod, lambda node: isinstance(node, tvm.tirx.Bind) and any(node.var.same_as(arg) for arg in multiply.args[:2]))
+        assert sorted(bind.value.op.name for bind in operands) == ["tl.vmi.vbrc", "tl.vmi.vci"]
+        (doubled,) = [bind.value for bind in operands if bind.value.op.name == "tl.vmi.vbrc"]
+        assert int(doubled.args[0]) == 2
     else:
-        message = "Parallel-local value" if use == "lane" else "reload it as a scalar of the same type"
-        with pytest.raises(tvm.error.InternalError, match=f"VerifyParallelToPTO.*address.*{message}"):
+        with pytest.raises(tvm.error.InternalError, match="VerifyParallelToPTO.*address.*reload it as a scalar of the same type"):
             _lower_capture(main)
 
 
@@ -211,6 +223,43 @@ def test_point_cast_bound_inside_parallel(rounding, mode):
     assert defs[cast.args[0]].op.name == "tl.vmi.vmul"
 
 
+def bound_gather_kernel(rounding):
+    @T.prim_func
+    def main(X: T.Tensor((128,), "float32"), Y: T.Tensor((128,), "float32"), alpha: T.float32):
+        with T.Kernel(1):
+            x = T.alloc_shared((128,), T.float32)
+            y = T.alloc_shared((128,), T.float32)
+            T.copy(X, x)
+            with T.SimdVF(lanes=128):
+                for i in T.Parallel(128):
+                    # A UB load keeps this Bind from being inlined before Verify.
+                    idx = T.bind(T.cast(x[0] * alpha, T.int32, round=rounding))
+                    y[i] = x[(i + idx) % 128]
+            T.copy(y, Y)
+
+    return main
+
+
+@pytest.mark.parametrize("rounding,mode", [("rp", "C"), ("", "Z"), ("rm", "F")])
+def test_bound_gather_rounding(rounding, mode):
+    _, stages = lower_case("bound_gather_" + mode, bound_gather_kernel(rounding))
+    tir = tvm.tirx
+    before = stages["VerifyParallelToPTO_before"]
+    (loop,) = [loop for loop in nodes(before, tir.For) if loop.kind == tir.ForKind.PARALLEL]
+    assert any(isinstance(b.value, tir.Cast) and str(b.value.dtype) == "int32" for b in nodes(loop.body, tir.Bind))
+    mod = stages["VectorizeParallelToPTO_after"]
+    bindings = binding_values(mod)
+    (gather,) = _vmi_calls(mod)["tl.vmi.vgather"]
+    offsets = bindings[gather.args[2]]
+    add = bindings[offsets.args[0]]
+    broadcast = bindings[add.args[1]]
+    assert broadcast.op.name == "tl.vmi.vbrc" and str(broadcast.dtype) == "int32x128"
+    cast = bindings[bindings[broadcast.args[0]]]
+    assert cast.op.name == "tl.vmi.vcvt" and str(cast.dtype) == "int32"
+    assert cast.annotations["rounding"].value == mode
+    assert bindings[cast.args[0]].op.name == "tl.vmi.vmul"
+
+
 def _opaque_index(k):
     return tvm.tirx.call_extern("int32", "opaque_test", k)
 
@@ -254,7 +303,7 @@ def test_mask_cannot_guard_scalar_effects(site, nested):
         ("div", None),
         ("write", None),
         ("varying", "lane-uniform scalar"),
-        ("load", "loaded value"),
+        ("load", None),
         ("bad_write", "alignment"),
     ],
 )
@@ -303,5 +352,12 @@ def test_lazy_scalar_offset(mode, reason):
     if mode == "div":
         division = choice.args[1]
         assert isinstance(division, tvm.tirx.FloorDiv) and division.dtype == "int32"
+    elif mode == "load":
+        scalar_load = choice.args[1]
+        assert isinstance(scalar_load, tvm.tirx.BufferLoad)
+        assert scalar_load.buffer.same_as(load.args[0].args[0].buffer)
+        condition = choice.args[0]
+        assert isinstance(condition, tvm.tirx.LT) and int(condition.a) == 0
+        assert tvm.arith.Analyzer().can_prove_equal(scalar_load.indices[0] + 1, condition.b)
     else:
         assert int(choice.args[1]) == 1

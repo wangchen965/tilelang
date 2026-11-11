@@ -12,6 +12,7 @@ import pytest
 
 from tilelang import tvm
 from tvm import tirx
+from tvm.tirx.script.builder.ir import alloc_buffer
 import tilelang.ascend.language as T
 from tilelang.ascend import transform
 from tilelang.ascend.target import normalize_pto_target
@@ -119,6 +120,75 @@ def test_fill_verify_accepts_runtime_float_expression():
 
     expected = tvm.IRModule.from_expr(main.with_attr("target", normalize_pto_target("pto")))
     tvm.ir.assert_structural_equal(_verify(main), expected)
+
+
+@pytest.mark.pto
+@pytest.mark.parametrize("kind", ["local", "var", "int64"])
+def test_fill_verify_scalar_view_metadata(kind):
+    @T.prim_func
+    def main(k: T.int32):
+        x = T.alloc_shared((256,), "float32")
+        y = T.alloc_shared((256,), "float32")
+        if kind == "local":
+            slot = T.alloc_local((1,), "int32")
+            slot[0] = k
+            view = tirx.decl_buffer((128,), x.dtype, data=x.data, elem_offset=slot[0], scope=x.scope())
+        elif kind == "var":
+            offset = T.alloc_var("int32", init=k)
+            view = tirx.decl_buffer((128,), y.dtype, data=y.data, elem_offset=offset, scope=y.scope())
+        else:
+            stride = T.alloc_shared((1,), "int64")
+            stride[0] = T.Cast("int64", k)
+            view = tirx.decl_buffer((2, 128), x.dtype, data=x.data, strides=(T.Cast("int32", stride[0]), 1), scope=x.scope())
+        with T.SimdVF(lanes=128):
+            T.fill(y, T.float32(1))
+            if kind == "var":
+                view[0] = x[0]
+            elif kind == "local":
+                y[0] = view[0]
+            else:
+                y[0] = view[1, 0]
+
+    expected = tvm.IRModule.from_expr(main.with_attr("target", normalize_pto_target("pto")))
+    tvm.ir.assert_structural_equal(_verify(main), expected)
+
+
+@pytest.mark.pto
+def test_fill_verify_metadata_does_not_relax_ordinary_access():
+    @T.prim_func
+    def main():
+        y = T.alloc_shared((256,), "float32")
+        slot = T.alloc_local((1,), "int32")
+        slot[0] = 1
+        index = T.alloc_var("int32", init=2)
+        with T.SimdVF(lanes=128):
+            T.fill(y, T.float32(1))
+            # Both loads belong to the address, but the next statement uses an ordinary index.
+            view = tirx.decl_buffer((128,), y.dtype, data=y.data, elem_offset=index + slot[0], scope=y.scope())
+            view[0] = T.float32(2)
+            y[index] = T.float32(3)
+
+    with pytest.raises(tvm.error.InternalError, match="buffer `index`.*only UB"):
+        _verify(main)
+
+
+@pytest.mark.pto
+@pytest.mark.parametrize("store", [False, True])
+def test_fill_verify_volatile_view_metadata_outside_parallel(store):
+    @T.prim_func
+    def main():
+        y = T.alloc_shared((256,), "float32")
+        offset = alloc_buffer((1,), "int32", scope="shared.dyn", annotations={"tirx.volatile": 1})
+        with T.SimdVF(lanes=128):
+            T.fill(y, T.float32(1))
+            view = tirx.decl_buffer((128,), y.dtype, data=y.data, elem_offset=offset[0], scope=y.scope())
+            if store:
+                view[0] = T.float32(2)
+            else:
+                y[0] = view[0]
+
+    with pytest.raises(tvm.error.InternalError, match=r"buffer `offset`.*tirx\.volatile"):
+        _verify(main)
 
 
 @pytest.mark.pto
