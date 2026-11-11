@@ -780,6 +780,17 @@ def test_nondivisible_unit_builds_remaining_prefix_mask():
 
     fors = _collect(mod, lambda n: isinstance(n, tvm.tirx.For))
     assert [_as_int(f.extent) for f in fors] == [2], f"expected the Q=2 chunk loop, got {fors}"
+    # Both descriptors cover 128 logical elements in the first chunk and
+    # 22 in the tail. The load instruction still reads a full vector.
+    q = fors[0].loop_var
+    for index, width in enumerate((lanes, E - lanes)):
+        analyzer = tvm.arith.Analyzer()
+        analyzer.bind(q, tvm.tirx.IntImm(q.dtype, index))
+        for load in calls["tl.vmi.vload"]:
+            assert load.dtype.lanes == lanes
+            assert analyzer.can_prove_equal(load.args[0].args[1], width)
+        for store in calls["tl.vmi.vstore"]:
+            assert analyzer.can_prove_equal(store.args[1].args[1], width)
 
 
 @pytest.mark.pto
@@ -1099,14 +1110,15 @@ def test_integer_shift_uses_data_dtype_and_tail_mask(dtype, right, varying_count
             T.copy(B, b)
             with T.SimdVF(lanes=64):
                 for i in T.Parallel(65):
-                    if varying_count:
-                        count = a[i] & T.Cast(dtype, 7)
-                    else:
-                        count = a[0] & T.Cast(dtype, 7)
-                    if right:
-                        b[i] = a[i] >> count
-                    else:
-                        b[i] = a[i] << count
+                    for j in T.serial(2):
+                        if varying_count:
+                            count = a[i] & T.Cast(dtype, 7)
+                        else:
+                            count = T.Cast(dtype, j * 8)
+                        if right:
+                            b[i] = a[i] >> count
+                        else:
+                            b[i] = a[i] << count
             T.copy(b, B)
 
     mod, _ = _lower_capture(main)

@@ -660,7 +660,7 @@ def test_conditional_interleaved_destination_is_rejected():
 
     _, error = _lower_capture(main, expect_error=True)
     assert error is not None, "an interleaved conditional destination must be rejected"
-    assert "continuous" in str(error) or "cannot prove" in str(error), f"expected an address diagnostic, got: {error}"
+    assert "indexed access requires scatter in IfThenElse then branch" in str(error), str(error)
 
 
 @pytest.mark.pto

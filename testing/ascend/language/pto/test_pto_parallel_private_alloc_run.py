@@ -41,6 +41,7 @@ def test_fp8_private_array_vector_copy_compiles(dtype):
         (63, 64, 1, False, "int32"),
         (64, 64, 1, False, "int32"),
         (65, 64, 1, False, "int32"),
+        (8, 64, 64, False, "int32"),
         (131, 64, 3, False, "int32"),
         (131, 64, 3, True, "int32"),
         (259, 128, 1, False, "int32"),
@@ -404,6 +405,38 @@ def test_per_lane_accumulation(case):
         if case == "serial_outer" or a[i] > 0:
             state[i % 64] += a[i] * (2 if case == "serial_outer" else 1)
             expected[i] = state[i % 64]
+    torch.testing.assert_close(kernel(a.npu()).cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("kind", ["var", "array"])
+def test_2d_accumulation_preserves_column_lanes(kind):
+    @T.prim_func
+    def main(A: T.Tensor((64, 64), "int32"), Out: T.Tensor((64,), "int32")):
+        with T.Kernel(1):
+            x = T.alloc_shared((64, 64), "int32")
+            y = T.alloc_shared((64,), "int32")
+            T.copy(A, x)
+            with T.SimdVF(lanes=64):
+                if kind == "var":
+                    acc = T.alloc_var("int32", init=0)
+                    for i, j in T.Parallel(64, 8):
+                        acc = acc + x[i, j]
+                    for j in T.Parallel(64):
+                        y[j] = acc
+                else:
+                    # The continuous dimension can also be the outer axis.
+                    slot = T.alloc_local((1,), "int32")
+                    slot[0] = 0
+                    for j, i in T.Parallel(8, 64):
+                        slot[0] = slot[0] + x[i, j]
+                    for j in T.Parallel(64):
+                        y[j] = slot[0]
+            T.copy(y, Out)
+
+    kernel = tilelang.compile(main, target="pto", out_idx=-1)
+    a = torch.arange(4096, dtype=torch.int32).reshape(64, 64)
+    expected = torch.zeros(64, dtype=torch.int32)
+    expected[:8] = a[:, :8].sum(0)
     torch.testing.assert_close(kernel(a.npu()).cpu(), expected, rtol=0, atol=0)
 
 
