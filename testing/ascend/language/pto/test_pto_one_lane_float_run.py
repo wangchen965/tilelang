@@ -211,6 +211,18 @@ def test_bound_cast_in_parallel(rounding, shifts):
         torch.testing.assert_close(out.cpu(), torch.arange(128, dtype=torch.int32) + shift, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("rounding,shifts", [("rp", (2, -1)), ("", (1, -1)), ("rm", (1, -2))])
+def test_bound_gather_rounding_run(rounding, shifts):
+    from testing.ascend.language.pto.test_pto_simdvf_scalar_consumers import bound_gather_kernel
+
+    kernel = tilelang.compile(bound_gather_kernel(rounding), target="pto")
+    data = torch.arange(1, 129, dtype=torch.float32)
+    for alpha, shift in zip((1.25, -1.25), shifts):
+        out = torch.empty_like(data).npu()
+        kernel(data.npu(), out, alpha)
+        torch.testing.assert_close(out.cpu(), torch.roll(data, -shift), rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("lanes", [64, 128, 256])
 @pytest.mark.parametrize("mode", ["float", "integer", "logic"])
 def test_shared_condition_on_device(lanes, mode):

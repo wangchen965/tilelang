@@ -233,14 +233,14 @@ def test_bound_scalar_offset(array, case):
 @pytest.mark.parametrize(
     "case, reason",
     [
-        ("varying", "loaded value"),
-        ("indirect", "loaded value"),
-        ("stride", "cannot prove"),
+        ("varying", None),
+        ("indirect", None),
+        ("stride", None),
         ("point", "requires a scalar"),
         ("vector", "requires a scalar"),
     ],
 )
-def test_invalid_bound_offset(case, reason):
+def test_bound_offset_legality(case, reason):
     @T.prim_func
     def main(A: T.Tensor((192,), "int32"), B: T.Tensor((64,), "int32"), start: T.int32, alpha: T.float32):
         with T.Kernel(1):
@@ -266,7 +266,16 @@ def test_invalid_bound_offset(case, reason):
                         row = 1
             T.copy(b, B)
 
-    _reject(main, reason)
+    if reason:
+        _reject(main, reason)
+    else:
+        stages, _ = lower_capture(main)
+        mod = stages["vectorize"]
+        if case == "indirect":
+            assert len(_ops(mod, "vload")) == 1
+            assert not _ops(mod, "vgather")
+        else:
+            assert len(_ops(mod, "vgather")) == 1
 
 
 def vector_writeback_kernel(array, dtype, bind):

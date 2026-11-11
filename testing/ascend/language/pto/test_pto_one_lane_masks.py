@@ -345,8 +345,9 @@ def test_masked_point_offset_window(offset):
 
     ops, values = lower_ops(main)
     (scatter,) = ops["tl.vmi.vscatter"]
-    assert int(scatter.args[2]) == offset - 3
-    assert int(values[scatter.args[3]].args[0]) == 3
+    base, offsets = scatter.args[2:4]
+    assert str(offsets.dtype) == "uint16x128"
+    assert int(base) + int(values[offsets].args[0]) == offset
 
 
 def cross_unit_cast(lanes, n):

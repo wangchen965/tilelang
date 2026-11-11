@@ -28,6 +28,7 @@
 #include "ascend/layout/pto_parallel_layout.h"
 #include "ascend/op/utils.h"
 #include "ascend/target_utils.h"
+#include "ascend/transform/buffer_version.h"
 #include "ascend/transform/parallel_to_pto_utils.h"
 #include "ascend/transform/vf_regions.h"
 #include "backend/common/target_utils.h"
@@ -240,6 +241,36 @@ public:
   BufferUseDefCollector() = default;
 
   using arith::IRVisitorWithAnalyzer::IRVisitorWithAnalyzer;
+
+  void VisitStmt(const Stmt &stmt) final {
+    // Flat AllocBuffer definitions remain active for later siblings. Every
+    // enclosing statement restores the allocation environment on exit.
+    if (stmt.as<AllocBufferNode>()) {
+      IRVisitorWithAnalyzer::VisitStmt(stmt);
+      return;
+    }
+    const size_t allocation_mark = active_allocations_.size();
+    BufferVersionMap saved_versions = buffer_versions_;
+    IRVisitorWithAnalyzer::VisitStmt(stmt);
+    active_allocations_.resize(allocation_mark);
+    buffer_versions_ = std::move(saved_versions);
+  }
+
+  void VisitStmt_(const SeqStmtNode *op) final {
+    if (!InsidePtoSimdVF()) {
+      IRVisitorWithAnalyzer::VisitStmt_(op);
+      return;
+    }
+    // Bind aliases are visible only within their lexical sequence.
+    auto saved_aliases = pto_simd_ctx_stack_.back().values.aliases;
+    IRVisitorWithAnalyzer::VisitStmt_(op);
+    pto_simd_ctx_stack_.back().values.aliases = std::move(saved_aliases);
+  }
+
+  void VisitStmt_(const AllocBufferNode *op) final {
+    active_allocations_.push_back(op->buffer);
+    IRVisitorWithAnalyzer::VisitStmt_(op);
+  }
 
   void RunInferStep(int cur_infer_id, InferLevel level, bool update_queue,
                     LayoutMap &layout_map, const LayoutMap &strict_layout_map,
@@ -609,13 +640,6 @@ public:
     // Copy the annotated layout map to local variable
     Map<Buffer, Layout> layout_map = annotated_layout_map_;
 
-    for (const auto &unit : pto_parallel_units_) {
-      ICHECK(!pto_loop_layouts_.count(unit.root));
-      Fragment layout =
-          pto::InferPtoParallelLayout(unit.root, unit.lane_bounds);
-      pto_loop_layouts_.Set(unit.root, layout);
-    }
-
     Map<Buffer, Layout> strict_layout_map;
     int num_infer = infer_list_.size();
 
@@ -724,9 +748,7 @@ public:
       }
     }
 
-    // PTO lane layouts were solved from the deferred unit list before generic
-    // inference. Merge them here so this result collection also runs when the
-    // worklist is empty.
+    // Include PTO lane layouts even when the generic worklist is empty.
     for (const auto &[root, layout] : pto_loop_layouts_) {
       ICHECK(layout.defined());
       ICHECK(!for_map.count(root))
@@ -758,6 +780,8 @@ public:
     // Shared C++ decision point: "pto" in keys selects the PTO codegen and
     // the SIMD_VF lane layout path (see tilelang/ascend/target.py).
     target_is_pto_ = TargetIsPTO(target_);
+    if (target_is_pto_)
+      pto_storage_.Build(f->body);
     this->operator()(f->body);
     // Compute floating fragment buffers after collection
     ComputeFloatingFragmentBuffers(f->body);
@@ -774,9 +798,7 @@ private:
 
   // PTO SIMD_VF lane context: parallel loops inside the block distribute
   // logical points over [0, L) lanes from tl.simdvf_lanes instead of SIMT
-  // threads. Only the lane bounds are carried: the lane placeholder Var
-  // comes from the loop layout's own inverse fragment, and the vectorize
-  // pass recovers real addresses from that same fragment.
+  // threads. Track register aliases visible to each Parallel loop.
   // Returns true when the lane context was pushed. A PTO SIMD_VF block
   // without a Parallel requiring lane conversion needs no lanes annotation
   // and gets no lane context, including explicit SIMD nests.
@@ -804,7 +826,9 @@ private:
         << lanes;
     Range lane_bounds = Range::FromMinExtent(make_zero(DataType::Int(32)),
                                              IntImm(DataType::Int(32), lanes));
-    pto_simd_ctx_stack_.push_back({lane_bounds});
+    pto_simd_ctx_stack_.push_back({lane_bounds, {}});
+    pto_simd_ctx_stack_.back().values.locals = pto::InferPtoLocalRegisters(
+        pto_storage_, GetRef<SBlock>(op), {}, lanes);
     return true;
   }
 
@@ -1043,13 +1067,13 @@ private:
           });
 
       if (InsidePtoSimdVF() && !pto::UsesExplicitSIMD(op->body)) {
-        // PTO lane layouts are built from the original nest and stay outside
-        // the generic layout worklist. Only the outermost Parallel root of a
-        // unit is recorded; nested Parallel layers are part of this unit.
-        // Defer inference until collection has finished so later constraint
-        // producers (e.g. Fragment buffers) can be collected first.
-        pto_parallel_units_.push_back(
-            {GetRef<For>(op), CurrentPtoLaneBounds()});
+        // PTO lane layouts depend only on the nest and its lexical environment.
+        For root = GetRef<For>(op);
+        pto_loop_layouts_.Set(root, pto::InferPtoParallelLayout(
+                                        root, CurrentPtoLaneBounds(),
+                                        active_allocations_, buffer_versions_,
+                                        &analyzer_, pto_storage_,
+                                        pto_simd_ctx_stack_.back().values));
         return;
       }
 
@@ -1084,14 +1108,29 @@ private:
       in_pto_simd_vf_vec_.push_back(in_pto_simd);
       pto_lane_bounds_.push_back(in_pto_simd ? CurrentPtoLaneBounds()
                                              : Range());
+    } else if (target_is_pto_) {
+      // Candidate offset proofs need the enclosing serial range. Preserve
+      // the existing traversal for the other Ascend code generators.
+      IRVisitorWithAnalyzer::VisitStmt_(op);
     } else {
       IRVisitorWithAnalyzer::VisitStmt(op->body);
     }
   }
 
   void VisitStmt_(const SBlockNode *op) final {
+    // A manually versioned buffer already has its physical version axis.
+    // AutoSchedule adds its own axes later, with lane-uniform selectors.
+    if (target_is_pto_) {
+      if (auto versions = op->annotations.Get(kManualMultiBuffer)) {
+        for (const auto &[storage, count] :
+             versions.value().cast<BufferVersionMap>()) {
+          buffer_versions_.Set(storage, count);
+        }
+      }
+    }
     // VF-local owners may only be referenced through reshaped aliases.
     for (auto buffer : op->alloc_buffers) {
+      active_allocations_.push_back(buffer);
       if (buffer_data_to_buffers_.count(buffer->data)) {
         auto buffers = buffer_data_to_buffers_[buffer->data];
         buffers.push_back(buffer);
@@ -1155,9 +1194,10 @@ private:
           // Even an annotation-only Fragment view constrains the threads
           // owning the shared register storage.
           Array<Buffer> aliases = buffer_data_to_buffers_[buffer->data];
-          if (std::none_of(
-                  aliases.begin(), aliases.end(),
-                  [&](const Buffer &alias) { return alias.same_as(buffer); })) {
+          if (std::none_of(aliases.begin(), aliases.end(),
+                           [buffer = buffer](const Buffer &alias) {
+                             return alias.same_as(buffer);
+                           })) {
             aliases.push_back(buffer);
             buffer_data_to_buffers_.Set(buffer->data, aliases);
           }
@@ -1217,6 +1257,22 @@ private:
     // This enables tracking fragment buffer accesses through Bind values.
     bind_var_to_expr_.Set(op->var, op->value);
     IRVisitorWithAnalyzer::VisitStmt_(op);
+    if (InsidePtoSimdVF()) {
+      auto &values = pto_simd_ctx_stack_.back().values;
+      // Without promoted locals, region arithmetic produces at most one lane.
+      // A saved local can also carry a full vector from a preceding unit.
+      if (!values.locals.empty()) {
+        pto::PtoInverseMapping region;
+        const pto::ValueContext ctx{values.aliases, Var(), region,
+                                    &analyzer_,     {},    false,
+                                    &pto_storage_};
+        if (auto kind = pto::InferValueKind(op->value, ctx);
+            kind != pto::ValueKind::kScalar)
+          values.aliases.Define(op->var, kind);
+      } else if (pto::NeedsRegionValueLowering(op->value, values.aliases)) {
+        values.aliases.Define(op->var, pto::ValueKind::kOneLaneVmi);
+      }
+    }
   }
 
   // Helper: recursively collect fragment buffers from an expression,
@@ -1349,8 +1405,8 @@ private:
     }
     // PTO lane units are not in infer_list_stmt_ but their accesses are still
     // inside a TileOp-equivalent unit, not floating accesses.
-    for (const auto &unit : pto_parallel_units_) {
-      PostOrderVisit(unit.root, [&](const ObjectRef &node) {
+    for (const auto &[root, layout] : pto_loop_layouts_) {
+      PostOrderVisit(root, [&](const ObjectRef &node) {
         nodes_in_tileops.insert(node.get());
       });
     }
@@ -1463,23 +1519,19 @@ private:
   // [0, 1) — no synthetic fallback Var is ever created.
   IterVar thread_binding_;
   std::vector<RegionThreadScope> region_thread_scope_stack_;
-  struct PtoParallelUnit {
-    For root;
-    Range lane_bounds;
-  };
+  pto::ParallelStorageQuery pto_storage_;
+  std::vector<Buffer> active_allocations_;
+  BufferVersionMap buffer_versions_;
   // PTO SIMD_VF nesting stack. Only non-empty on the PTO target: entering a
   // SIMD_VF block under a non-PTO target keeps the stack empty so the
   // AscendC SIMD path is untouched.
   struct PtoSimdVFContext {
     Range lane_bounds;
+    pto::PtoLayoutValues values;
   };
   std::vector<PtoSimdVFContext> pto_simd_ctx_stack_;
   // Whether the whole function targets PTO (keys contain "pto").
   bool target_is_pto_ = false;
-  // PTO units captured during traversal. Each retains the original outermost
-  // For and the lane bounds of the region it was collected from. Inference is
-  // deferred until collection completes.
-  std::vector<PtoParallelUnit> pto_parallel_units_;
   // PTO lane layouts keyed by the original outermost For node. These roots
   // are solved directly from the nest and never enter infer_list_ or the
   // generic layout worklist.

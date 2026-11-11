@@ -413,6 +413,28 @@ def test_scalar_integer_runtime_cast(npu, src, dst):
 
 
 @pytest.mark.pto
+def test_int64_scalar_slot_address(npu):
+    @T.prim_func
+    def main(A: T.Tensor((3, 128), "bfloat16"), base: T.uint64, delta: T.int64, C: T.Tensor((128,), "bfloat16")):
+        with T.Kernel(1):
+            a = T.alloc_shared((3, 128), "bfloat16")
+            c = T.alloc_shared((128,), "bfloat16")
+            T.copy(A, a)
+            with T.SimdVF(lanes=128):
+                for i in T.Parallel(128):
+                    counter = T.cast(base, "int64") + delta
+                    c[i] = a[T.cast(counter % 3, "int32"), i]
+            T.copy(c, C)
+
+    kernel = tilelang.compile(main, target="pto", out_idx=-1)
+    data = torch.arange(3 * 128).reshape(3, 128).to(torch.bfloat16)
+    device_data = data.to(npu)
+    # The counters are 2**32 and -1. Their floor remainders are 1 and 2.
+    for base, delta, slot in [(2**32 + 1, -1, 1), (1, -2, 2)]:
+        assert torch.equal(kernel(device_data, base, delta).cpu(), data[slot])
+
+
+@pytest.mark.pto
 def test_scalar_integer_literal_cast(npu):
     @T.prim_func
     def main(C: T.Buffer((128,), "int32")):

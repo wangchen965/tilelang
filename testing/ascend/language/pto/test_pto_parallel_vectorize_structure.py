@@ -1099,14 +1099,15 @@ def test_integer_shift_uses_data_dtype_and_tail_mask(dtype, right, varying_count
             T.copy(B, b)
             with T.SimdVF(lanes=64):
                 for i in T.Parallel(65):
-                    if varying_count:
-                        count = a[i] & T.Cast(dtype, 7)
-                    else:
-                        count = a[0] & T.Cast(dtype, 7)
-                    if right:
-                        b[i] = a[i] >> count
-                    else:
-                        b[i] = a[i] << count
+                    for j in T.serial(2):
+                        if varying_count:
+                            count = a[i] & T.Cast(dtype, 7)
+                        else:
+                            count = T.Cast(dtype, j * 8)
+                        if right:
+                            b[i] = a[i] >> count
+                        else:
+                            b[i] = a[i] << count
             T.copy(b, B)
 
     mod, _ = _lower_capture(main)
