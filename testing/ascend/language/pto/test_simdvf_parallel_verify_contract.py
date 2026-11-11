@@ -412,8 +412,8 @@ def _k_float_constant_minmax(dtype, op, *, cast_to_f16=False):
     return main
 
 
-def _k_float_minmax_unclassifiable_operand(dtype="float32"):
-    """An interleaved load operand that the lane analysis cannot classify."""
+def _k_float_minmax_interleaved_operand(dtype="float32"):
+    """The interleaved load is a lane-varying gather operand."""
     value_dtype = getattr(T, dtype)
 
     @T.prim_func
@@ -659,13 +659,13 @@ def _unit_predicate(case, func):
 @pytest.mark.parametrize(
     ("make_condition", "reason"),
     [
-        (lambda i: tvm.tirx.LT(i < 2, i < 4), "ordered comparison of bool operands has no lane-mask lowering"),
-        (lambda i: tvm.tirx.Select(i == 0, i < 2, i < 4), "a bool-valued Select has no vreg lowering"),
-        (lambda i: tvm.tirx.Min(i < 2, i < 4), "Min/Max of bool operands has no lane-mask lowering"),
-        (lambda i: tvm.tirx.Max(i < 2, i < 4), "Min/Max of bool operands has no lane-mask lowering"),
+        (lambda i: tvm.tirx.LT(i < 2, i < 4), "type: ordered comparison of bool operands has no lane-mask lowering"),
+        (lambda i: tvm.tirx.Select(i == 0, i < 2, i < 4), "type: a bool-valued Select has no vreg lowering"),
+        (lambda i: tvm.tirx.Min(i < 2, i < 4), "type: Min/Max of bool operands has no lane-mask lowering"),
+        (lambda i: tvm.tirx.Max(i < 2, i < 4), "type: Min/Max of bool operands has no lane-mask lowering"),
         (
-            lambda i: tvm.tirx.bitwise_and(i, 1) > 0,
-            "bitwise mask combine `tirx.bitwise_and` requires bool (lane-mask) operands",
+            lambda i: tvm.tirx.Call("bool", tvm.ir.Op.get("tirx.bitwise_and"), [i, 1]),
+            "expression: if condition: tirx.bitwise_and requires matching bool scalar operands",
         ),
     ],
     ids=["bool-lt", "bool-select", "bool-min", "bool-max", "int-bitwise-and"],
@@ -687,7 +687,7 @@ def test_invalid_mask_operand_reports_unit(make_condition, reason):
     with normalize_pto_target("pto"), pytest.raises(Exception) as caught:
         ascend_transform.VerifyParallelToPTO()(mod)
     message = str(caught.value)
-    assert f"[VerifyParallelToPTO] type: {reason}" in message, message
+    assert f"[VerifyParallelToPTO] {reason}" in message, message
     assert "[at region #0, unit #0 " in message, message
 
 
@@ -741,13 +741,10 @@ def test_constant_float_minmax_pair_is_accepted(dtype, op):
     assert error is None, f"a constant {op} pair must not be rejected: {error}"
 
 
-def test_minmax_with_an_unclassifiable_operand_keeps_the_original_diagnostic():
-    """`kUnknown` keeps the access/classification diagnostic, not the new rule."""
-    _, error = _lower_capture(_k_float_minmax_unclassifiable_operand(), expect_error=True)
-    assert error is not None, "an interleaved Min operand must be rejected"
-    message = str(error)
-    assert "two lane-uniform operands" not in message, f"an unclassifiable operand must not be reported as a double scalar: {message}"
-    assert "classified" in message or "cannot prove" in message, f"expected the original access/classification diagnostic, got: {message}"
+def test_minmax_with_interleaved_operand_uses_gather():
+    stages, error = _lower_capture(_k_float_minmax_interleaved_operand())
+    assert error is None
+    assert len(_collect(stages["vectorize"], lambda node: _is_vmi_call(node, "vgather"))) == 1
 
 
 # ---------------------------------------------------------------------------
@@ -1033,12 +1030,13 @@ def test_unit_checks_predicated_loads_in_nested_expression_positions(position):
             elif position == "metadata":
                 body = tvm.tirx.AttrStmt(access, "test_metadata", tvm.tirx.const(0), node.body)
             else:
-                body = tvm.tirx.Evaluate(tvm.tirx.BufferLoad(destination, [tvm.tirx.Cast("int32", access)]))
+                indices_view = tvm.tirx.decl_buffer(source.shape, "int32", data=source.data)
+                index = tvm.tirx.BufferLoad(indices_view, indices, predicate=access.predicate)
+                body = tvm.tirx.Evaluate(tvm.tirx.BufferLoad(destination, [index]))
             return tvm.tirx.For(node.loop_var, node.min, node.extent, node.kind, body, annotations=node.annotations)
 
         mod.update_func(global_var, func.with_body(tvm.tirx.stmt_functor.ir_transform(func.body, None, inject, ["tirx.For"])))
-    diagnostic = "address expression contains a loaded value" if position == "index" else "non-trivial access predicate"
-    with normalize_pto_target("pto"), pytest.raises(Exception, match=rf"\[VerifyParallelToPTO\].*{diagnostic}"):
+    with normalize_pto_target("pto"), pytest.raises(Exception, match=r"\[VerifyParallelToPTO\].*non-trivial access predicate"):
         ascend_transform.VerifyParallelToPTO()(mod)
 
 

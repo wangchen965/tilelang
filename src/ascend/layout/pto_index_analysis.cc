@@ -6,12 +6,17 @@
 
 #include "pto_index_analysis.h"
 
+#include "ascend/transform/parallel_to_pto_utils.h"
+
 #include <tvm/ir/op.h>
+#include <tvm/tirx/analysis.h>
+#include <tvm/tirx/op.h>
 #include <tvm/tirx/stmt_functor.h>
 
 #include <functional>
 #include <limits>
 #include <sstream>
+#include <unordered_set>
 #include <utility>
 
 namespace tvm {
@@ -79,21 +84,37 @@ Optional<PrimExpr> ResolveIndexAliases(const PrimExpr &index,
   if (bind_env.empty()) {
     return index;
   }
-  // A Bind definition containing a BufferLoad is an SSA
-  // *value*, not a coordinate alias — never expand it into a memory read.
-  // The check runs at *every* substitution step (not only on the original
-  // index) so the value-identity rule propagates through coordinate
-  // alias chains (alias = saved; ... A[i + alias - IDX[i]]).
-  auto def_is_pure_coordinate = [&](const PrimExpr &def_expr) {
-    bool has_load = false;
-    PostOrderVisit(def_expr, [&](const ObjectRef &node) {
-      if (node.as<BufferLoadNode>()) {
-        has_load = true;
-      }
-    });
-    return !has_load;
-  };
+  // Load-dependent Bind definitions are values, including arithmetic aliases
+  // of a saved load. Keep their identity instead of creating fresh UB reads.
+  using VarSet =
+      std::unordered_set<Var, ffi::ObjectPtrHash, ffi::ObjectPtrEqual>;
+  Map<Var, Integer> load_dependency;
+  VarSet inspecting;
   constexpr int kMaxDepth = 64;
+  std::function<bool(const PrimExpr &, int)> depends_on_load =
+      [&](const PrimExpr &expr, int depth) {
+        if (depth > kMaxDepth) {
+          return false; // The ordinary alias budget diagnoses this chain.
+        }
+        bool result = false;
+        PostOrderVisit(expr, [&](const ObjectRef &node) {
+          if (node.as<BufferLoadNode>()) {
+            result = true;
+          } else if (const auto *vn = node.as<VarNode>()) {
+            Var var = GetRef<Var>(vn);
+            if (load_dependency.count(var)) {
+              result |= load_dependency[var]->value != 0;
+            } else if (bind_env.count(var) && !inspecting.count(var)) {
+              inspecting.insert(var);
+              bool dependency = depends_on_load(bind_env[var], depth + 1);
+              load_dependency.Set(var, Integer(dependency ? 1 : 0));
+              result |= dependency;
+              inspecting.erase(var);
+            }
+          }
+        });
+        return result;
+      };
   // Expression-size budget. The depth cap alone is not enough —
   // every substitution round can double the expression (x1 = i + i;
   // x2 = x1 + x1; ...), so a 26-deep chain already exploded to 2^26 nodes
@@ -107,48 +128,29 @@ Optional<PrimExpr> ResolveIndexAliases(const PrimExpr &index,
     PostOrderVisit(expr, [&](const ObjectRef &) { ++nodes; });
     return nodes;
   };
-  bool exhausted = true;
-  std::function<bool(PrimExpr &, int)> resolve = [&](PrimExpr &expr,
-                                                     int depth) -> bool {
-    if (depth > kMaxDepth) {
-      exhausted = false;
-      return false;
-    }
-    const VarNode *found = nullptr;
-    PostOrderVisit(expr, [&](const ObjectRef &node) {
-      if (found == nullptr) {
-        if (auto *var_node = node.as<VarNode>()) {
-          if (bind_env.count(GetRef<Var>(var_node))) {
-            found = var_node;
-          }
-        }
-      }
-    });
-    if (found == nullptr) {
-      return true;
-    }
-    // Check the definition *before* substituting; a load-valued
-    // definition reached through any alias depth is rejected.
-    const PrimExpr &def = bind_env[GetRef<Var>(found)];
-    if (!def_is_pure_coordinate(def)) {
-      exhausted = false;
-      return false;
-    }
-    expr = SubstituteVar(expr, found, def);
-    if (count_nodes(expr) > kMaxNodes) {
-      std::ostringstream oss;
-      oss << "bind alias resolution exceeded the expression-size budget ("
-          << kMaxNodes
-          << " nodes); the alias chain expands too much "
-             "(e.g. doubling definitions like x = y + y)";
-      throw PtoAnalysisError(oss.str());
-    }
-    return resolve(expr, depth + 1);
-  };
   PrimExpr result = index;
   try {
-    if (!resolve(result, 0) || !exhausted) {
-      return Optional<PrimExpr>();
+    for (int depth = 0; depth <= kMaxDepth; ++depth) {
+      Optional<Var> alias;
+      PostOrderVisit(result, [&](const ObjectRef &node) {
+        if (auto var = node.as<Var>(); !alias && var && bind_env.count(*var) &&
+                                       !depends_on_load(bind_env[*var], 0)) {
+          alias = var.value();
+        }
+      });
+      if (!alias) {
+        return result;
+      }
+      result =
+          SubstituteVar(result, alias.value().get(), bind_env[alias.value()]);
+      if (count_nodes(result) > kMaxNodes) {
+        std::ostringstream oss;
+        oss << "bind alias resolution exceeded the expression-size budget ("
+            << kMaxNodes
+            << " nodes); the alias chain expands too much "
+               "(e.g. doubling definitions like x = y + y)";
+        throw PtoAnalysisError(oss.str());
+      }
     }
   } catch (const ffi::Error &err) {
     // A tvm-internal failure during substitution (e.g. an int32
@@ -158,23 +160,59 @@ Optional<PrimExpr> ResolveIndexAliases(const PrimExpr &index,
         std::string("bind alias resolution hit a tvm-internal error: ") +
         err.what());
   }
-  return result;
+  return std::nullopt;
+}
+
+bool IsOrdinaryUbScope(const std::string &scope) {
+  return scope == "shared" || scope == "shared.dyn";
+}
+
+bool IsPtoIndexDType(DataType dtype) {
+  return (dtype.is_int() || dtype.is_uint()) && dtype.lanes() == 1 &&
+         (dtype.bits() == 8 || dtype.bits() == 16 || dtype.bits() == 32);
+}
+
+bool IsPtoScalarCoordinate(const PrimExpr &expr, const Var &vector_var,
+                           const Map<Var, PrimExpr> &bind_env,
+                           const Var &lane_var) {
+  bool scalar = IsPtoIndexDType(expr.dtype());
+  PostOrderVisit(expr, [&](const ObjectRef &node) {
+    if (node.as<BufferLoadNode>() || node.as<CallNode>() ||
+        node.as<CastNode>()) {
+      scalar = false;
+    } else if (const auto *op = node.as<VarNode>()) {
+      Var var = GetRef<Var>(op);
+      scalar &= var.dtype().lanes() == 1 && !var.same_as(vector_var) &&
+                !var.same_as(lane_var) && !bind_env.count(var);
+    }
+  });
+  return scalar;
+}
+
+// Ordinary scalar local slots use the same value lowering as T.alloc_var
+// and T.alloc_local. The unit verifier checks their owner, shape and slot.
+static bool IsIndexLoadScope(const Buffer &buffer) {
+  const auto &scope = buffer.scope();
+  return IsOrdinaryUbScope(scope) ||
+         ((scope == "local" || scope == "local.var") &&
+          (buffer->dtype.is_int() || buffer->dtype.is_uint()) &&
+          IsSupportedScalarDType(buffer->dtype));
 }
 
 bool IsSupportedAddressExpr(const PrimExpr &expr) {
-  // Addresses may contain coordinate arithmetic, constants, casts
-  // and pure intrinsics — anything whose per-chunk evaluation is
-  // equivalent. Opaque/extern calls (call_extern is kOpaque in TVM) have
-  // no lowering rule; evaluating them once per chunk instead of per
-  // logical point changes the program, so they are rejected. A load
-  // inside an index makes the address data-dependent: the alias resolver
-  // already rejects Bind-introduced loaded indices, and a direct load
-  // must follow the same rule.
+  // Existing coordinate arithmetic remains legal. Ordinary UB loads are
+  // classified with their lane dependence separately; calls with no index
+  // lowering and memory in other address spaces remain unsupported.
   class AddressCheck : public ExprVisitor {
   public:
     bool supported = true;
     void VisitExpr_(const CallNode *op) final {
       if (!supported) {
+        return;
+      }
+      Call call = GetRef<Call>(op);
+      if (CheckPtoValueCall(call)) {
+        ExprVisitor::VisitExpr_(op);
         return;
       }
       const auto *op_node = op->op.as<OpNode>();
@@ -190,12 +228,371 @@ bool IsSupportedAddressExpr(const PrimExpr &expr) {
       }
       supported = false;
     }
-    void VisitExpr_(const BufferLoadNode *) final { supported = false; }
+    void VisitExpr_(const BufferLoadNode *op) final {
+      if (!IsIndexLoadScope(op->buffer)) {
+        supported = false;
+        return;
+      }
+      ExprVisitor::VisitExpr_(op);
+    }
     void VisitExprDefault_(const ffi::Object *) final { /* fine */ }
   };
   AddressCheck checker;
   checker(expr);
   return checker.supported;
+}
+
+namespace {
+
+// This expression is used only for lane-dependence proofs. Replacing a loaded
+// value by a symbolic scalar (uniform) or symbolic coefficient times lane
+// (varying) avoids proving a varying saved load to be a uniform scalar base.
+// All occurrences of one Bind reuse its symbol; separate source loads do not.
+class LoadedValueProof : public ExprMutator {
+public:
+  LoadedValueProof(const Var &vector_var, const PtoInverseMapping &mapping,
+                   const Map<Var, PrimExpr> &bind_env)
+      : vector_var_(vector_var), mapping_(mapping), bind_env_(bind_env) {
+    auto bind_extent = [&](const Var &var, int64_t extent) {
+      analyzer_.Bind(var, Range::FromMinExtent(make_zero(var.dtype()),
+                                               IntImm(var.dtype(), extent)));
+    };
+    bind_extent(mapping.lane_var, mapping.lanes);
+    bind_extent(mapping.chunk_var, mapping.chunk_count);
+    if (auto kept = mapping.SerialVar())
+      bind_extent(*kept, mapping.SerialExtent());
+  }
+
+  // Compare each expression with the same saved values at lane zero.
+  bool IsUniform(const PrimExpr &expr) {
+    PrimExpr value = VisitExpr(expr);
+    return analyzer_.CanProveEqual(value, AtLaneZero(value));
+  }
+
+  AccessPattern Classify(const PrimExpr &offset) {
+    PrimExpr value = VisitExpr(offset);
+    PrimExpr start = AtLaneZero(value);
+    if (analyzer_.CanProveEqual(value, start + mapping_.lane_var)) {
+      return AccessPattern::kContinuous;
+    }
+    return analyzer_.CanProveEqual(value, start) ? AccessPattern::kLaneUniform
+                                                 : AccessPattern::kIndexed;
+  }
+
+private:
+  PrimExpr VisitExpr_(const VarNode *op) final {
+    Var var = GetRef<Var>(op);
+    if (var.same_as(vector_var_)) {
+      return mapping_.index_expr;
+    }
+    if (!bind_env_.count(var)) {
+      return var;
+    }
+    if (symbols_.count(var)) {
+      return symbols_[var];
+    }
+    if (visiting_.count(var) || visiting_.size() >= 64) {
+      throw PtoAnalysisError("cyclic or too deep loaded index Bind definition");
+    }
+    visiting_.insert(var);
+    bool uniform = IsUniform(bind_env_[var]);
+    visiting_.erase(var);
+    // Preserve the entire definition's identity, even for an arithmetic alias
+    // of a saved index; it is evaluated where the Bind appears in the source.
+    PrimExpr result = MakeSymbol(var.dtype(), uniform);
+    symbols_.Set(var, result);
+    return result;
+  }
+
+  PrimExpr VisitExpr_(const BufferLoadNode *op) final {
+    if (mapping_.private_indices.count(op->buffer->data.get()))
+      return MakeSymbol(op->dtype, false);
+    bool uniform = true;
+    for (const PrimExpr &offset : op->buffer->ElemOffset(op->indices)) {
+      uniform &= IsUniform(offset);
+    }
+    return MakeSymbol(op->dtype, uniform);
+  }
+
+  PrimExpr AtLaneZero(const PrimExpr &value) const {
+    return SubstituteVar(value, mapping_.lane_var.get(),
+                         make_zero(mapping_.lane_var.dtype()));
+  }
+
+  PrimExpr MakeSymbol(DataType dtype, bool uniform) {
+    const bool supported = uniform ? IsSupportedScalarDType(dtype)
+                                   : IsSupportedElementDType(dtype);
+    if (!supported) {
+      throw PtoAnalysisError("unsupported dtype in a loaded index expression");
+    }
+    Var symbol("pto_loaded_index", dtype);
+    if (uniform) {
+      return symbol;
+    }
+    // Give the intercept an independent symbol too: the saved value at lane
+    // zero is not zero. Otherwise a product could incorrectly lose a varying
+    // dependence just because the proof substituted lane=0.
+    Var slope("pto_loaded_index_stride", dtype);
+    PrimExpr typed_lane = Cast(dtype, mapping_.lane_var);
+    return symbol + slope * typed_lane;
+  }
+
+  Var vector_var_;
+  const PtoInverseMapping &mapping_;
+  const Map<Var, PrimExpr> &bind_env_;
+  arith::Analyzer analyzer_;
+  Map<Var, PrimExpr> symbols_;
+  std::unordered_set<Var, ffi::ObjectPtrHash, ffi::ObjectPtrEqual> visiting_;
+};
+
+// Indexed addresses are emitted through the ordinary expression converter.
+// Keep its integer arithmetic subset here instead of accepting every pure
+// coordinate node merely because continuous scalar addressing can handle it.
+class IndexedExprCheck : public ExprFunctor<bool(const PrimExpr &)> {
+public:
+  IndexedExprCheck(const Var &vector_var, const Var &lane_var, int64_t lanes,
+                   const Map<Var, PrimExpr> &bind_env, LoadedValueProof &proof)
+      : vector_var_(vector_var), lane_var_(lane_var), lanes_(lanes),
+        bind_env_(bind_env), proof_(proof) {}
+
+  Array<PrimExpr> Check(const PrimExpr &expr) {
+    RequiresVmi(expr);
+    return std::move(signed_narrowing_inputs_);
+  }
+
+private:
+  // Validate the expression and return whether conversion emits a VMI value.
+  // Algebraic uniformity alone does not turn an operation on VMI operands
+  // into a scalar operation.
+  bool RequiresVmi(const PrimExpr &expr) {
+    if (IsPtoScalarCoordinate(expr, vector_var_, bind_env_, lane_var_)) {
+      return false;
+    }
+    return VisitExpr(expr);
+  }
+
+  bool VisitExpr_(const VarNode *op) final {
+    Var var = GetRef<Var>(op);
+    if (bind_env_.count(var)) {
+      if (auto cached = bind_requires_vmi_.Get(var)) {
+        return *cached;
+      }
+      if (visiting_.count(var) || visiting_.size() >= 64) {
+        throw PtoAnalysisError("cyclic or too deep loaded index definition");
+      }
+      visiting_.insert(var);
+      bool requires_vmi = RequiresVmi(bind_env_[var]);
+      visiting_.erase(var);
+      bind_requires_vmi_.Set(var, requires_vmi);
+      return requires_vmi;
+    }
+    return var.same_as(vector_var_) || var.same_as(lane_var_);
+  }
+
+  bool VisitExpr_(const BufferLoadNode *op) final {
+    if (!IsIndexLoadScope(op->buffer)) {
+      throw PtoAnalysisError(
+          "gather/scatter indices must be loaded from "
+          "ordinary UB or local slots; Fragment and GM are unsupported");
+    }
+    // This load's address is classified separately. Its coordinates are not
+    // values emitted by ConvertExpr (for example, a buffer-version index).
+    return !proof_.IsUniform(GetRef<BufferLoad>(op));
+  }
+
+  bool VisitExpr_(const CastNode *op) final {
+    const bool requires_vmi = RequiresVmi(op->value);
+    CastContext context{requires_vmi ? CastValueKind::kVectorVmi
+                                     : CastValueKind::kScalar,
+                        requires_vmi ? lanes_ : 1};
+    std::string why;
+    if (!PlanValueCast(op, context, &why)) {
+      throw PtoAnalysisError(
+          "indexed offset Cast has no supported conversion: " + why);
+    }
+    if (requires_vmi && op->value.dtype() == DataType::Int(32) &&
+        op->dtype == DataType::Int(16)) {
+      signed_narrowing_inputs_.push_back(op->value);
+    }
+    return requires_vmi;
+  }
+
+  bool VisitExpr_(const CallNode *op) final {
+    Call call = GetRef<Call>(op);
+    if (!CheckPtoValueCall(call)) {
+      return VisitExprDefault_(op);
+    }
+    bool requires_vmi = false;
+    for (const PrimExpr &arg : call->args) {
+      requires_vmi |= RequiresVmi(arg);
+    }
+    return requires_vmi;
+  }
+
+  bool VisitExpr_(const FloatImmNode *) final { return false; }
+
+  bool BinaryRequiresVmi(const char *vmi_op, DataType dtype,
+                         const PrimExpr &lhs, const PrimExpr &rhs) {
+    const bool lhs_requires_vmi = RequiresVmi(lhs);
+    const bool rhs_requires_vmi = RequiresVmi(rhs);
+    const bool requires_vmi = lhs_requires_vmi || rhs_requires_vmi;
+    if (requires_vmi && !IsSupportedVectorBinaryOp(vmi_op, dtype)) {
+      std::ostringstream oss;
+      oss << vmi_op << " on " << dtype
+          << " elements is not supported by the VMI operation matrix";
+      throw PtoAnalysisError(oss.str());
+    }
+    return requires_vmi;
+  }
+
+  bool VisitExpr_(const AddNode *op) final {
+    return BinaryRequiresVmi("vadd", op->dtype, op->a, op->b);
+  }
+  bool VisitExpr_(const SubNode *op) final {
+    return BinaryRequiresVmi("vsub", op->dtype, op->a, op->b);
+  }
+  bool VisitExpr_(const MulNode *op) final {
+    return BinaryRequiresVmi("vmul", op->dtype, op->a, op->b);
+  }
+  bool VisitExpr_(const DivNode *op) final {
+    return BinaryRequiresVmi("vdiv", op->dtype, op->a, op->b);
+  }
+  bool VisitExpr_(const FloorDivNode *op) final {
+    return BinaryRequiresVmi("vfloordiv", op->dtype, op->a, op->b);
+  }
+  bool VisitExpr_(const FloorModNode *op) final {
+    return BinaryRequiresVmi("vfloormod", op->dtype, op->a, op->b);
+  }
+
+  bool CheckScalarCoordinate(const PrimExpr &expr, const PrimExpr &lhs,
+                             const PrimExpr &rhs) {
+    if (!proof_.IsUniform(expr)) {
+      return VisitExprDefault_(expr.get());
+    }
+    RequiresVmi(lhs);
+    RequiresVmi(rhs);
+    return false;
+  }
+  bool VisitExpr_(const ModNode *op) final {
+    return CheckScalarCoordinate(GetRef<PrimExpr>(op), op->a, op->b);
+  }
+  bool VisitExpr_(const MinNode *op) final {
+    return CheckScalarCoordinate(GetRef<PrimExpr>(op), op->a, op->b);
+  }
+  bool VisitExpr_(const MaxNode *op) final {
+    return CheckScalarCoordinate(GetRef<PrimExpr>(op), op->a, op->b);
+  }
+  bool VisitExpr_(const SelectNode *op) final {
+    // The address whitelist has already excluded opaque condition calls.
+    return CheckScalarCoordinate(GetRef<PrimExpr>(op), op->true_value,
+                                 op->false_value);
+  }
+  bool VisitExprDefault_(const ffi::Object *op) final {
+    throw PtoAnalysisError(std::string("unsupported indexed offset node ") +
+                           op->GetTypeKey());
+  }
+
+  const Var &vector_var_;
+  const Var &lane_var_;
+  int64_t lanes_;
+  const Map<Var, PrimExpr> &bind_env_;
+  LoadedValueProof &proof_;
+  Array<PrimExpr> signed_narrowing_inputs_;
+  Map<Var, bool> bind_requires_vmi_;
+  std::unordered_set<Var, ffi::ObjectPtrHash, ffi::ObjectPtrEqual> visiting_;
+};
+
+} // namespace
+
+bool IsPtoLaneUniform(const PrimExpr &expr, const Var &vector_var,
+                      const PtoInverseMapping &mapping,
+                      const Map<Var, PrimExpr> &bind_env) {
+  LoadedValueProof proof(vector_var, mapping, bind_env);
+  return proof.IsUniform(expr);
+}
+
+Array<PrimExpr> CheckPtoIndexedOffsetExpr(const PrimExpr &offset,
+                                          const Var &vector_var,
+                                          const PtoInverseMapping &mapping,
+                                          const Map<Var, PrimExpr> &bind_env) {
+  LoadedValueProof proof(vector_var, mapping, bind_env);
+  IndexedExprCheck checker(vector_var, mapping.lane_var, mapping.lanes,
+                           bind_env, proof);
+  return checker.Check(offset);
+}
+
+Array<PrimExpr> PtoAddressMetadata(const Buffer &buffer,
+                                   const Array<PrimExpr> &indices) {
+  Array<PrimExpr> metadata{buffer->elem_offset};
+  bool uses_outer_coordinate = false;
+  for (size_t axis = 0; axis < indices.size(); ++axis) {
+    if (buffer->strides.empty()) {
+      if (uses_outer_coordinate) {
+        metadata.push_back(buffer->shape[axis]);
+      }
+      uses_outer_coordinate |= !is_zero(indices[axis]);
+    } else if (!is_zero(indices[axis])) {
+      metadata.push_back(buffer->strides[axis]);
+    }
+  }
+  return metadata;
+}
+
+void CheckPtoIndexedDType(DataType dtype) {
+  const bool byte_integer =
+      dtype.bits() == 8 && (dtype.is_int() || dtype.is_uint());
+  if (dtype.lanes() != 1 ||
+      (!byte_integer && dtype.bits() != 16 && dtype.bits() != 32) ||
+      !(dtype.is_int() || dtype.is_uint() || dtype.is_float() ||
+        dtype.is_bfloat16())) {
+    throw PtoAnalysisError(
+        "indexed gather/scatter requires an int8/uint8, B16 or B32 payload");
+  }
+}
+
+MemoryAccess AnalyzePtoAddress(const Buffer &buffer,
+                               const ffi::Array<PrimExpr> &indices,
+                               bool is_write, const Var &vector_var,
+                               const PtoInverseMapping &mapping,
+                               const Map<Var, PrimExpr> &bind_env) {
+  MemoryAccess result;
+  result.buffer = buffer;
+  result.is_write = is_write;
+
+  ffi::Array<PrimExpr> resolved;
+  for (const PrimExpr &index : indices) {
+    Optional<PrimExpr> alias = ResolveIndexAliases(index, bind_env);
+    if (!alias.defined()) {
+      throw PtoAnalysisError("index Bind alias chain is too deep or cyclic");
+    }
+    if (!IsSupportedAddressExpr(alias.value())) {
+      throw PtoAnalysisError("address expression contains an unsupported "
+                             "call or index load");
+    }
+    resolved.push_back(alias.value());
+    PrimExpr inverse =
+        SubstituteVar(alias.value(), vector_var.get(), mapping.index_expr);
+    result.start_indices.push_back(SubstituteVar(
+        inverse, mapping.lane_var.get(), make_zero(mapping.lane_var.dtype())));
+  }
+  auto offset = [&](const ffi::Array<PrimExpr> &at) {
+    ffi::Array<PrimExpr> offsets = buffer->ElemOffset(at);
+    if (offsets.size() != 1) {
+      throw PtoAnalysisError(
+          "ElemOffset must return exactly one physical axis");
+    }
+    return offsets[0];
+  };
+  result.source_indices = resolved;
+  result.original_offset = offset(resolved);
+
+  LoadedValueProof proof(vector_var, mapping, bind_env);
+  result.pattern = proof.Classify(result.original_offset);
+  if (!result.RequiresIndexedInstruction()) {
+    return result;
+  }
+  CheckPtoIndexedDType(buffer->dtype);
+  return result;
 }
 
 } // namespace pto

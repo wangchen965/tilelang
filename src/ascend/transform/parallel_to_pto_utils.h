@@ -2,10 +2,12 @@
  * \file parallel_to_pto_utils.h
  * \brief Shared read-only analysis helpers for PTO Parallel vectorization.
  *
- * VerifyParallelToPTO consumes these helpers to check the input contract;
- * VectorizeParallelToPTO re-runs the same analysis to build its VMI code.
- * Keeping one implementation guarantees the two passes classify the same
- * access identically.
+ * VerifyParallelToPTO proves owner legality and access-plan admission.
+ * VectorizeParallelToPTO resolves the current owner objects and reconstructs
+ * descriptors; address planning uses the same lexical facts as verification.
+ * LegalizeParallelToPTO must preserve allocation scope, data, dtype, shape,
+ * strides, storage offsets and coordinate bounds between these passes. A
+ * legalization that changes those premises must verify its result again.
  */
 
 #ifndef TVM_TL_ASCEND_TRANSFORM_PARALLEL_TO_PTO_UTILS_H_
@@ -19,6 +21,7 @@
 #include <tvm/tirx/stmt.h>
 
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <string>
@@ -43,6 +46,32 @@ using ffi::Optional;
 
 namespace pto {
 
+/*! Scope the analyzer to a For body, including symbolic min and extent. */
+class ScopedPtoLoopBounds {
+public:
+  ScopedPtoLoopBounds(arith::Analyzer *&analyzer, const For &loop);
+  ~ScopedPtoLoopBounds();
+
+private:
+  arith::Analyzer *&active_;
+  arith::Analyzer *outer_;
+  std::unique_ptr<arith::Analyzer> inner_;
+  With<arith::ConstraintContext> constraints_;
+};
+
+// Apply a lexical assumption only if its value cannot change on a later read.
+bool IsSafelyReevaluableValue(const PrimExpr &value);
+
+void EnterPtoAssumption(WithGroup<arith::ConstraintContext> *scope,
+                        arith::Analyzer *analyzer, const AttrStmtNode *attr);
+
+// Add a safe scalar IfThenElse condition as a fact only in its dominated
+// branch. The else branch receives the negated condition.
+void EnterPtoBranchCondition(WithGroup<arith::ConstraintContext> *scope,
+                             arith::Analyzer *analyzer,
+                             const PrimExpr &condition, bool then_branch,
+                             const Map<Var, PrimExpr> &bind_env = {});
+
 /*! Explicit legacy SIMD instructions already operate on vector blocks.
  * Their containing Parallel nest retains its pre-VMI treatment. */
 bool UsesExplicitSIMD(const Stmt &stmt);
@@ -59,6 +88,8 @@ enum class AccessPattern {
   kContinuous,
   /*! Address independent of lane at the current program point. */
   kLaneUniform,
+  /*! Per-lane element offsets lowered by gather/scatter. */
+  kIndexed,
 };
 
 std::string AccessPatternToString(AccessPattern pattern);
@@ -71,27 +102,22 @@ std::string AccessPatternToString(AccessPattern pattern);
  */
 struct MemoryAccess {
   Buffer buffer;
-  DataType elem_dtype;
   bool is_write = false;
 
-  /*! Full element offset relative to buffer->data, incl. elem_offset,
-   * version dims, outer coordinates and chunk offset (lane term included).
-   */
-  PrimExpr data_offset;
-  /*! indices_after_inverse: buffer indices with the inverse-mapped logical
-   * coordinates (lane appears via the lane Var in one index). */
-  Array<PrimExpr> indices_after_inverse;
+  /*! Source element offset; convert at the current source program point. */
+  PrimExpr original_offset;
+  /*! Unflattened source indices, preserving explicit casts. */
+  Array<PrimExpr> source_indices;
   /*! indices with lane bound to 0: the start element of this vector access.
    */
   Array<PrimExpr> start_indices;
-  /*! data_offset with lane bound to 0. */
-  PrimExpr start_offset;
   AccessPattern pattern = AccessPattern::kUnknown;
-};
 
-// PtoAnalysisError, SubstituteVar, ResolveIndexAliases and
-// IsSupportedAddressExpr live in pto_index_analysis.h (included above) so
-// PTO lane-layout planning and the consumers here share one implementation.
+  bool RequiresIndexedInstruction() const {
+    return pattern == AccessPattern::kIndexed ||
+           (is_write && pattern == AccessPattern::kLaneUniform);
+  }
+};
 
 /*!
  * \brief The inverse lane mapping of a 1D PTO parallel loop.
@@ -102,6 +128,9 @@ struct MemoryAccess {
  * where p is the per-lane chunk position.
  */
 struct PtoInverseMapping {
+  // Slot zero in a Parallel-owned allocation holds a separate value per lane.
+  std::set<const VarNode *> private_indices;
+
   /*! Lane variable of the enclosing SIMD_VF (analysis placeholder). */
   Var lane_var;
   /*! Chunk position variable (per-lane column index). */
@@ -139,19 +168,19 @@ struct PtoInverseMapping {
   /*! Vectorized dimension: true selects the inner (j) dim. */
   bool select_inner = true;
 
-  /*! The loop variable substituted into addresses (the vectorized one). */
-  const VarNode *vector_var() const {
+  PrimExpr ActiveLanes(const PrimExpr &chunk) const;
+
+  /*! The original loop variable kept as a serial loop in a 2D unit. */
+  Optional<Var> SerialVar() const {
     if (!is_2d) {
-      return nullptr; // 1D: the caller passes the single loop var
+      return {};
     }
-    return select_inner ? inner_var.get() : outer_var.get();
+    return select_inner ? outer_var : inner_var;
   }
-  /*! The loop variable kept as a serial loop (2D only). */
-  const VarNode *serial_var() const {
-    if (!is_2d) {
-      return nullptr;
-    }
-    return select_inner ? outer_var.get() : inner_var.get();
+
+  /*! Extent of the kept serial loop, or zero for a 1D unit. */
+  int64_t SerialExtent() const {
+    return is_2d ? (select_inner ? outer_extent : inner_extent) : 0;
   }
 };
 
@@ -170,7 +199,7 @@ PtoInverseMapping InvertPtoLaneLayout(const For &loop);
  *
  * The helper resolves bind aliases, substitutes
  * loop_var -> chunk * L + lane_var, computes ElemOffset, and proves the
- * access pattern with the analyzer over the full lane range (continuous:
+ * access pattern over the full lane range (continuous:
  * data_offset == start_offset + lane as an identity; lane-uniform: the
  * offset does not depend on lane). Returns a fully populated MemoryAccess
  * or throws PtoAnalysisError with a reason. */
@@ -178,12 +207,120 @@ MemoryAccess AnalyzeBufferAccess(const Buffer &buffer,
                                  const Array<PrimExpr> &indices, bool is_write,
                                  const Var &loop_var,
                                  const PtoInverseMapping &mapping,
-                                 arith::Analyzer *analyzer,
                                  const Map<Var, PrimExpr> &bind_env = {});
 
-/*! Check whether a dtype is supported by the unified element
- * addressing convention: the buffer element dtype itself must not carry
- * vector lanes and must not be a packed sub-byte type (FP4 etc.).
+void CheckPtoIndexedDType(DataType dtype);
+
+/*! Prove that every continuous UB store starts at a 32-byte boundary.
+ *
+ * Layout candidates must fit one version slot. Instruction selection checks
+ * the start alignment and leaves crossing descriptors to version layout.
+ */
+const char *PtoContinuousStoreAlignmentError(
+    const MemoryAccess &access, const Var &loop_var,
+    const PtoInverseMapping &mapping, const Map<Var, PrimExpr> &bind_env,
+    const std::vector<Buffer> &allocations,
+    const Map<Var, int> &buffer_versions, arith::Analyzer *analyzer,
+    bool check_slot_span);
+
+/*! The existing allocation described by an indexed access. Resolving an owner
+ * does not allocate, copy or initialize storage. */
+struct IndexedMemoryOwner {
+  Buffer buffer;
+  PrimExpr origin;
+  PrimExpr extent; // Counted in access elements, including for a packed owner.
+};
+
+/*! Shared UB descriptor primitives for the explicit VMI legalization path. */
+void ValidateUbBuffer(const Buffer &buffer, const std::string &op_name,
+                      const Span &span);
+Array<PrimExpr> BufferZeros(const Buffer &buffer);
+std::string BufferContext(const Buffer &buffer);
+PrimExpr MakeDescriptor(const Buffer &buffer, const Array<PrimExpr> &starts,
+                        const PrimExpr &extent, int rw_mask);
+bool RepresentableInInt64(arith::Analyzer *analyzer, const PrimExpr &value);
+PrimExpr WidenToInt64(const PrimExpr &value);
+
+struct ExpressionStabilityScan {
+  bool has_load = false;
+  bool has_call = false;
+  std::string first_unstable_type;
+};
+
+bool StableIndexedAddressNode(const ObjectRef &node);
+ExpressionStabilityScan
+ScanExpressionStability(const PrimExpr &expr,
+                        bool (*is_stable)(const ObjectRef &));
+
+/*! Prove the physical owner's tight layout and stable capacity. */
+IndexedMemoryOwner CheckIndexedAllocationStorage(arith::Analyzer *analyzer,
+                                                 const Buffer &owner,
+                                                 const std::string &op_name,
+                                                 const Span &span);
+
+/*! Convert a checked allocation capacity to whole byte-addressable access
+ * elements. The allocation may itself use packed FP4 storage. */
+PrimExpr ConvertIndexedCapacity(arith::Analyzer *analyzer,
+                                const PrimExpr &extent, DataType owner_dtype,
+                                DataType access_dtype,
+                                const std::string &context, const Span &span);
+
+/*! Prove a dtype-changing view lies within the allocation. */
+void CheckIndexedTypedView(arith::Analyzer *analyzer, const Buffer &view,
+                           const Buffer &owner, const PrimExpr &typed_extent,
+                           const std::string &op_name, const Span &span,
+                           bool allow_strided = false);
+
+/*! Find the unique active allocation sharing the source buffer's data Var. */
+Buffer FindAllocationOwner(const std::vector<Buffer> &active_allocations,
+                           const Buffer &source, const std::string &op_name,
+                           const Span &span = Span());
+
+/*! Check that an allocation can describe the indexed Parallel access in view
+ * elements. */
+IndexedMemoryOwner CheckIndexedMemoryOwner(const Buffer &source,
+                                           const Buffer &owner,
+                                           arith::Analyzer *analyzer,
+                                           const std::string &context,
+                                           const Span &span = Span());
+
+/*! Reconstruct the current owner's origin and capacity after Verify. The
+ * descriptor uses allocation-time shape Vars, regardless of analyzer facts at
+ * the access. Vectorize recomputes the offset encoding from those lexical facts
+ * while reusing Verify's owner storage proof across LegalizeParallelToPTO. */
+IndexedMemoryOwner DescribeIndexedMemoryOwner(const Buffer &source,
+                                              const Buffer &owner);
+
+/*! Build a whole-owner may-access descriptor. Scatter does not assert dense or
+ * unconditional write coverage through this descriptor. */
+PrimExpr MakeIndexedMemoryDescriptor(const IndexedMemoryOwner &owner,
+                                     DataType access_dtype, bool is_write,
+                                     const Optional<PrimExpr> &version = {},
+                                     const Optional<PrimExpr> &extent = {});
+
+/*! Scalar instruction base and vector element offsets. Computed coordinates
+ * may reference the mapping's chunk or lane variables. Loaded indices retain
+ * their source expressions. */
+struct PtoIndexedAccessPlan {
+  PrimExpr base;
+  PrimExpr offsets;
+  /*! Address offsets are relative to this physical version slot, when present.
+   */
+  Optional<PrimExpr> version_index;
+  PrimExpr descriptor_extent;
+  bool generate_uint16_coordinates = false;
+};
+
+/*! Select a legal scalar base and vector offset encoding for layout
+ * inference, Verify and Vectorize without rewriting source indices or
+ * evaluating saved loads again. */
+PtoIndexedAccessPlan PlanPtoIndexedAccess(
+    const MemoryAccess &access, const IndexedMemoryOwner &owner,
+    const Var &loop_var, const PtoInverseMapping &mapping,
+    arith::Analyzer *analyzer, const Map<Var, int> &buffer_versions = {},
+    const Map<Var, PrimExpr> &bind_env = {});
+
+/*! A Parallel vector element must have one lane and 8, 16 or 32 bits.
  *
  * E4M3FN and E5M2 are supported element types; the other FP8 variants
  * (float8_e4m3 with its own TIR dtype, E8M0, FNUZ, HiF8) are not, even
@@ -193,11 +330,18 @@ MemoryAccess AnalyzeBufferAccess(const Buffer &buffer,
 bool IsSupportedElementDType(DataType dtype);
 void CheckBroadcastDType(DataType dtype, const std::string &context);
 
+/*! Lane-1 scalar dtypes admitted to the PTO backend. PTOAS and BiSheng
+ * determine which operations can execute in the selected scope. */
+bool IsSupportedScalarDType(DataType dtype);
+
 /*! The two FP8 element types the conversion matrix supports: float8_e4m3fn and
  * float8_e5m2. Deliberately narrower than the codegen's FP8 name mapping:
  * admitting a type here means its conversion directions were validated, not
  * just that a target name exists. */
 bool IsSupportedFloat8(DataType dtype);
+
+void SetPtoIndexStorage(PtoInverseMapping *mapping,
+                        const Array<Buffer> &private_allocations);
 
 /*! Value category of one value-Cast position.  The kind is supplied by the
  * caller (Verify from AnalyzeLaneUse, Vectorize from the converted input
@@ -266,11 +410,8 @@ struct VectorCastPlan {
 
 using CastPlan = std::variant<ScalarCastPlan, VectorCastPlan>;
 
-// Maps a frontend boolean-combine op name (tirx./tir.bitwise_{and,or,not}
-// or tir.{And,Or,Not}) to the PTODSL bitwise vector op whose mask register
-// overload implements the boolean combine ("vand"/"vor"/"vnot"); returns
-// nullptr for any other name.
-const char *MaskLogicVmiOpName(const std::string &tir_op_name);
+// Maps a bool-valued bitwise call to its VMI mask operation.
+const char *GetPtoMaskLogicOp(const tirx::Call &call);
 
 // The tirx.* unary math ops with a VMI mapping (fabs/exp/log/sqrt):
 // returns the VMI op name, or nullptr for any other name.
@@ -281,6 +422,7 @@ const char *VectorUnaryVmiOpName(const std::string &tirx_op_name);
  * elements; vadd/vsub additionally allow i8; vdiv admits f16/f32 only.
  * Unsupported combinations are rejected instead of synthesizing
  * widening chains. */
+const char *GetPtoUnaryOp(const tirx::Call &call);
 bool IsSupportedVectorUnaryOp(const std::string &tirx_op, DataType dtype);
 bool IsSupportedVectorBinaryOp(const std::string &vmi_op, DataType dtype);
 bool ContainsRuntimeValue(const PrimExpr &expr);
@@ -300,6 +442,10 @@ enum class PtoBitOp {
 
 PtoBitOp GetPtoBitOp(const tirx::Call &call);
 
+/*! Check the operand contract of a supported value call. Returns false for
+ * other calls, which may still be valid scalar address intrinsics. */
+bool CheckPtoValueCall(const tirx::Call &call);
+
 /*! Read-only lane-use classification of a value expression.
  * Shared by the metadata check and the operation type check so both
  * consume the same source semantics. Mirrors the structural conversion
@@ -313,19 +459,16 @@ enum class LaneUse {
 std::string LaneUseToString(LaneUse use);
 
 /*! Analysis context for AnalyzeLaneUse: the unit's loop var, inverse
- * mapping and analyzer, the bind-definition environment, a cache of
+ * mapping, the bind-definition environment, a cache of
  * already-classified bind vars, the set of known external scalar vars
  * (params / buffer data pointers / outer-scope definitions), and the
  * recursion guards of the classification walk. */
 struct LaneUseContext {
   const pto::ParallelStorageQuery *storage = nullptr;
   For unit;
-  Var loop_var;
-  /*! In a 2D unit the coordinate of the non-vectorized dimension
-   * is a uniform scalar at the program point. Unset for 1D. */
-  Var serial_var;
-  PtoInverseMapping mapping;
   arith::Analyzer *analyzer = nullptr;
+  Var loop_var;
+  PtoInverseMapping mapping;
   Map<Var, PrimExpr> bind_env;
   Map<Var, Integer> classified; // bind var -> 0 uniform / 1 varying
   /*! Known external scalar vars: vars outside the unit that are

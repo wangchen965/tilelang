@@ -5,6 +5,8 @@
 #ifndef TVM_TL_PTO_CODEGEN_CODEGEN_PTO_H_
 #define TVM_TL_PTO_CODEGEN_CODEGEN_PTO_H_
 
+#include <tvm/arith/analyzer.h>
+
 #include <cstddef>
 #include <cstdint>
 #include <iosfwd>
@@ -90,6 +92,7 @@ private:
   bool NeedsCastptr_(const VarNode *buffer_var, DataType elem_dtype) const;
   std::string ScalarPointerBase_(const VarNode *buffer_var, DataType elem_dtype,
                                  const std::string &scope);
+  arith::Analyzer *store_assumptions_{nullptr};
   std::string GetAccessPtrExpr_(const CallNode *op);
   std::string GetPointerExpr(const VarNode *buffer_var, DataType elem_dtype,
                              const PrimExpr &index);
@@ -100,7 +103,7 @@ private:
   std::string GetMutableVectorRef(const PrimExpr &address,
                                   const std::string &op_name);
   std::string PrintCondition(const PrimExpr &condition);
-  std::string GetAddressOfExpr_(const CallNode *op);
+  std::string GetAddressOfExpr_(const CallNode *op, bool masked_store = false);
   std::string GetAscendCopyGmUbExpr_(const CallNode *op);
   std::string GetAscendCopyUbGmExpr_(const CallNode *op);
   void RecordAscendCopyPadValue_(const CallNode *op);

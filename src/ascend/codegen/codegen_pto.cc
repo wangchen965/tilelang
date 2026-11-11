@@ -7,6 +7,7 @@
 #include "ascend/op/nd2nz.h"
 
 #include "ascend/op/builtin.h"
+#include "ascend/transform/parallel_to_pto_utils.h"
 #include "ascend/transform/vmi_alloc.h"
 #include "backend/common/codegen/codegen_utils.h"
 #include "backend/common/target_utils.h"
@@ -3014,13 +3015,31 @@ void CodeGenTileLangPTO::EmitBufferAllocation(const Buffer &buffer) {
   RegisterHandleType_(buffer->data.get(), buffer->dtype);
 }
 
-std::string CodeGenTileLangPTO::GetAddressOfExpr_(const CallNode *op) {
+std::string CodeGenTileLangPTO::GetAddressOfExpr_(const CallNode *op,
+                                                  bool masked_store) {
   ICHECK_EQ(op->args.size(), 1U);
   const auto *load = op->args[0].as<BufferLoadNode>();
   ICHECK(load) << "address_of expects BufferLoad";
   ICHECK_EQ(load->indices.size(), 1U)
       << "CodeGenTileLangPTO only supports flat memory";
-  return GetPointerExpr(load->buffer.get(), load->indices[0]);
+  PrimExpr offset = load->indices[0];
+  const int bits = load->buffer->dtype.bits();
+  const std::string scope = ScopeOfBuffer(load->buffer.get());
+  if (masked_store && store_assumptions_ &&
+      (scope == "shared" || scope == "shared.dyn") &&
+      load->buffer->dtype.is_scalar() &&
+      (bits == 8 || bits == 16 || bits == 32)) {
+    // PTOAS sees the pointer expression, but not the enclosing T.assume.
+    // Make the proven alignment factor explicit without changing the address.
+    const int elements = 256 / bits;
+    PrimExpr wide = cast(DataType::Int(64), offset);
+    PrimExpr remainder = floormod(wide, elements);
+    if (!arith::Analyzer().CanProveEqual(remainder, 0) &&
+        store_assumptions_->CanProveEqual(remainder, 0)) {
+      offset = truncdiv(wide, elements) * elements;
+    }
+  }
+  return GetPointerExpr(load->buffer.get(), offset);
 }
 
 std::string CodeGenTileLangPTO::GetAccessPtrExpr_(const CallNode *op) {
@@ -5711,6 +5730,10 @@ void CodeGenTileLangPTO::PrintPtoVmiCall_(const CallNode *op,
           os << "pto.cast(" << PrintExpr_(arg) << ", "
              << PtoSignlessIntegerTypeName(arg.dtype()) << ")";
         }
+      } else if (op_name == "tl.vmi.vstore" && i == 1 && op->args.size() == 4 &&
+                 is_zero(op->args[2]) && arg.as<CallNode>() &&
+                 arg.as<CallNode>()->op.same_as(builtin::address_of())) {
+        os << GetAddressOfExpr_(arg.as<CallNode>(), /*masked_store=*/true);
       } else if (should_wrap_typed_literal) {
         // PTODSL needs typed literal scalars for these VMI sources; preserve
         // the literal dtype instead of assuming every source is f32.
@@ -8003,6 +8026,17 @@ void CodeGenTileLangPTO::VisitStmt_(const AllocBufferNode *op) {
 }
 
 void CodeGenTileLangPTO::VisitStmt_(const AttrStmtNode *op) {
+  if (op->attr_key == tirx::attr::tilelang_assume) {
+    arith::Analyzer local;
+    auto *outer = store_assumptions_;
+    store_assumptions_ = outer ? outer : &local;
+    WithGroup<arith::ConstraintContext> assumptions;
+    tl::pto::EnterPtoAssumption(&assumptions, store_assumptions_, op);
+    VisitStmt(op->body);
+    store_assumptions_ = outer;
+    return;
+  }
+
   if (op->attr_key == "pragma_unroll_factor") {
     const auto *loop_var = op->node.as<VarNode>();
     const auto *factor = op->value.as<IntImmNode>();

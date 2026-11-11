@@ -453,10 +453,16 @@ def test_external_scalar_cast_stays_scalar():
 
 
 @pytest.mark.pto
-def test_uniform_load_cast_stays_scalar():
-    source = _lower_source(_ann_kernel("int8", "int32", 128, {}, uniform=True))
+@pytest.mark.parametrize("src", ["int8", "uint64"])
+def test_uniform_load_cast_stays_scalar(src):
+    source = _lower_source(_ann_kernel(src, "int32", 128, {}, uniform=True))
     assert _cast_lines(source) == []
     assert "pto.cast(" in source
+
+
+@pytest.mark.pto
+def test_int64_vector_load_is_rejected():
+    _expect_lower_error(_ann_kernel("int64", "int32", 128, {}), "int64 is not supported for vector loads")
 
 
 @pytest.mark.pto

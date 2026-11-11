@@ -713,7 +713,10 @@ private:
 
   Stmt VisitStmt_(const AttrStmtNode *op) override {
     if (op->attr_key == "tl.assume") {
-      PrimExpr condition = this->VisitExpr(Downcast<PrimExpr>(op->node));
+      // Preserve pure SSA conditions before scheduling can spill a boolean
+      // Bind to local.var. Memory snapshots stay opaque in this map.
+      PrimExpr condition = this->VisitExpr(
+          Substitute(Downcast<PrimExpr>(op->node), non_inlined_bindings_));
       auto n = CopyOnWrite(op);
       n->node = std::move(condition);
       return Parent::VisitStmt_(n.get());

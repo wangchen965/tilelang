@@ -773,6 +773,20 @@ def test_simplify_keeps_bind_read_before_write():
     simplify_and_compare(mod_before, mod_before)
 
 
+def test_assume_keeps_saved_load_after_buffer_update():
+    A, C = buffer_pair()
+    saved = tirx.Var("saved", "bool")
+    body = tirx.SeqStmt(
+        [
+            tirx.Bind(saved, T.float32(0) < A[0]),
+            tirx.BufferStore(A, T.float32(0), [0]),
+            tirx.AttrStmt(saved, "tl.assume", "saved", tirx.BufferStore(C, T.float32(1), [0])),
+        ]
+    )
+    mod = tvm.IRModule.from_expr(tirx.PrimFunc([A, C], body))
+    simplify_and_compare(mod, mod)
+
+
 @pytest.mark.parametrize(
     "make_value",
     [
