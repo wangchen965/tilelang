@@ -724,6 +724,67 @@ def test_indexed_dtype_view_uses_access_element_units(owner_dtype, view_dtype):
     assert out.args[2].same_as(offsets) and out.args[3].same_as(mask)
 
 
+@pytest.mark.parametrize("scatter", [False, True], ids=["gather", "scatter"])
+@pytest.mark.parametrize("access_dtype,capacity", [("uint8", 256), ("uint16", 128), ("uint32", 64)])
+@pytest.mark.pto
+def test_indexed_fp4_owner_uses_access_view(scatter, access_dtype, capacity):
+    owner = _buffer((512,), dtype="float4_e2m1fn")
+    view = _view(owner, (capacity,), dtype=access_dtype)
+    address = _load(view, [_int(1)])
+    offsets = _vec("offsets", "uint32" if access_dtype == "uint32" else "uint16")
+    mask = _mask("mask")
+    if scatter:
+        call = _vscatter(_vec("values", access_dtype), address, offsets=offsets, mask=mask)
+    else:
+        result_dtype = "uint16" if access_dtype == "uint8" else access_dtype
+        call = _vgather(address, elem=result_dtype, offsets=offsets, mask=mask)
+    (out,) = _vmi_calls(_run(_sblock(_evaluate(call), owner)), call.op.name)
+    _assert_typed_owner_plan(out, address_index=int(scatter), owner=owner, dtype=access_dtype, e=capacity, d=1, rw=2 if scatter else 1)
+    assert out.args[-2].same_as(offsets) and out.args[-1].same_as(mask)
+
+
+@pytest.mark.parametrize("scatter", [False, True], ids=["gather", "scatter"])
+@pytest.mark.pto
+def test_indexed_direct_fp4_access_rejected(scatter):
+    owner = _buffer((512,), dtype="float4_e2m1fn")
+    address = _load(owner, [_int(0)])
+    call = _vscatter(_vec("value", owner.dtype), address) if scatter else _vgather(address, elem=owner.dtype)
+    with pytest.raises(tvm.error.InternalError, match="does not support packed FP4"):
+        _run(_sblock(_evaluate(call), owner))
+
+
+@pytest.mark.pto
+def test_indexed_byte_view_preserves_fp4_packing_requirement():
+    owner = _buffer((513,), dtype="float4_e2m1fn")
+    view = _view(owner, (256,), dtype="uint8")
+    call = _vgather(_load(view, [_int(0)]), offsets=_vec("offsets", "uint16"), elem="uint16")
+    body = tirx.SeqStmt([tirx.AllocBuffer(owner, annotations={}), _evaluate(call)])
+    mod = ascend.LegalizePTOVMIMemoryAccess()(_module(body))
+    mod = tilelang.transform.LowerAccessPtr()(mod)
+    with pytest.raises(tvm.error.InternalError, match="fp4 buffer last-dim shape must be even"):
+        ascend.RewriteFp4ToFp4x2()(mod)
+
+
+@pytest.mark.pto
+@pytest.mark.parametrize("scatter", [False, True], ids=["gather", "scatter"])
+def test_indexed_dtype_view_with_a_trailing_byte(scatter):
+    owner = _buffer((513,), dtype="uint8")
+    mask = _mask("mask")
+    offsets = _vec("offsets", "uint16")
+    value = _vec("value", "uint16")
+
+    def build(size):
+        base = _load(_view(owner, (size,), dtype="uint16"), [_int(0)])
+        call = _vscatter(value, base, offsets=offsets, mask=mask) if scatter else _vgather(base, offsets=offsets, mask=mask, elem="uint16")
+        return _run(_sblock(_evaluate(call), owner))
+
+    (out,) = _vmi_calls(build(256), "tl.vmi.vscatter" if scatter else "tl.vmi.vgather")
+    _assert_typed_owner_plan(out, address_index=int(scatter), owner=owner, dtype="uint16", e=256, d=0, rw=2 if scatter else 1)
+    assert out.args[-2].same_as(offsets) and out.args[-1].same_as(mask)
+    with pytest.raises(tvm.error.InternalError, match="view range"):
+        build(257)
+
+
 @pytest.mark.pto
 def test_indexed_dtype_view_elem_offset_is_counted_once():
     owner = _buffer((256,), dtype="uint8")
@@ -792,18 +853,18 @@ def test_indexed_dtype_view_rejects_unsafe_layout_and_range():
 
 
 @pytest.mark.pto
-def test_indexed_dtype_view_requires_exact_dynamic_capacity_conversion():
+def test_indexed_dtype_view_uses_whole_elements_of_dynamic_capacity():
     n = tirx.Var("n", "int32")
     owner = tirx.decl_buffer((n,), "uint8", name="dynamic_bytes", scope="shared")
     view = tirx.decl_buffer((tirx.FloorDiv(n, _int(2)),), "uint16", name="dynamic_words", scope="shared", data=owner.data)
     call = _vgather(_load(view, [_int(0)]), offsets=_vec("offsets", "uint32"), mask=_mask("mask"), elem="uint16")
 
-    bounded = tirx.IfThenElse(tirx.And(n > 0, n <= 256), _evaluate(call), _evaluate(0))
-    with pytest.raises(tvm.error.InternalError, match="without truncating bits"):
-        _run(_sblock(bounded, owner), params=[n])
+    one_byte = tirx.IfThenElse(n == 1, _evaluate(call), _evaluate(0))
+    with pytest.raises(tvm.error.InternalError, match="positive whole-owner capacity"):
+        _run(_sblock(one_byte, owner), params=[n])
 
-    divisible = tirx.IfThenElse(tirx.And(tirx.And(n > 0, n <= 256), tirx.FloorMod(n, _int(2)) == 0), _evaluate(call), _evaluate(0))
-    body = _run(_sblock(divisible, owner), params=[n])
+    bounded = tirx.IfThenElse(tirx.And(n >= 2, n <= 256), _evaluate(call), _evaluate(0))
+    body = _run(_sblock(bounded, owner), params=[n])
     (out,) = _vmi_calls(body, "tl.vmi.vgather")
     base, pointer = _descriptor(out, 0)
     assert base.buffer.data.same_as(owner.data)
@@ -811,6 +872,15 @@ def test_indexed_dtype_view_requires_exact_dynamic_capacity_conversion():
     expected = tirx.FloorDiv(tirx.Cast("int64", n), _int(2, "int64"))
     tvm.ir.assert_structural_equal(pointer.args[1], expected)
     tvm.ir.assert_structural_equal(base.buffer.shape[0], expected)
+
+
+@pytest.mark.pto
+def test_indexed_view_requires_integer_instruction_base():
+    owner = _buffer((256,), name="owner")
+    view = tirx.decl_buffer((128,), "float32", data=owner.data, scope="shared", elem_offset=tirx.FloatImm("float32", 0.5))
+    call = _vgather(_load(view, [_int(0)]))
+    with pytest.raises(tvm.error.InternalError, match="requires a scalar integer instruction offset"):
+        _run(_sblock(_evaluate(call), owner))
 
 
 @pytest.mark.pto
@@ -1490,26 +1560,47 @@ def test_wrapping_cast_condition_does_not_install_false_facts(context):
         _run(_sblock(body, work))
 
 
-def test_descriptor_construction_with_branch_assertion():
+@pytest.mark.parametrize("explicit, access_position", [(False, "then"), (True, "then"), (True, "else"), (True, "after")])
+def test_descriptor_construction_with_branch_assertion(explicit, access_position):
     work = _buffer((1, 128))
     i = tirx.Var("i", "int32")
     condition = tirx.Cast("uint32", i - 1) < _int(2, "uint32")
     assertion = tirx.AssertStmt(i < 2, tirx.StringImm("range"))
-    store = _evaluate(_vstore(_vec("value"), _load(work, [_int(0), 64 * i])))
-    tail = tirx.IfThenElse(condition, tirx.SeqStmt([assertion, store]), None)
+    if explicit:
+        pointer = _access_ptr(work, [_int(0), _int(0)], 128, 2)
+        store = _evaluate(_vstore(_vec("value"), pointer, offset=64 * i))
+    else:
+        store = _evaluate(_vstore(_vec("value"), _load(work, [_int(0), 64 * i])))
+    # Only a store in the assertion's own branch may use its i < 2 fact.
+    # At i == 3 the assertion does not execute and an unguarded store is OOB.
+    if access_position == "then":
+        tail = tirx.IfThenElse(condition, tirx.SeqStmt([assertion, store]), None)
+    elif access_position == "else":
+        tail = tirx.IfThenElse(condition, assertion, store)
+    else:
+        tail = tirx.SeqStmt([tirx.IfThenElse(condition, assertion, None), store])
     body = tirx.For(i, 0, 4, tirx.ForKind.SERIAL, tail)
-    _assert_no_raw_address(_run(_sblock(body, work)))
+    if access_position == "then":
+        _assert_no_raw_address(_run(_sblock(body, work)))
+        return
+    with pytest.raises(tvm.error.InternalError, match="complete physical access envelope exceeds the descriptor"):
+        _run(_sblock(body, work))
 
 
 @pytest.mark.parametrize("scope", ["for_min", "for_extent", "block_min", "block_extent", "attr", "assume", "while"])
-def test_descriptor_construction_with_body_assertion(scope):
+@pytest.mark.parametrize("explicit, access_position", [(False, "inside"), (True, "inside"), (True, "after")])
+def test_descriptor_construction_with_body_assertion(scope, explicit, access_position):
     work = _buffer((1, 128))
     i, j = tirx.Var("i", "int32"), tirx.Var("j", "int32")
     execute_body = tirx.Var("execute_body", "bool")
     unsafe = tirx.Cast("int32", tirx.Cast("uint32", i - 1))
     assertion = tirx.AssertStmt(i < 2, tirx.StringImm("range"))
-    store = _evaluate(_vstore(_vec("value"), _load(work, [_int(0), 64 * i])))
-    scoped_body = tirx.SeqStmt([assertion, store])
+    if explicit:
+        pointer = _access_ptr(work, [_int(0), _int(0)], 128, 2)
+        store = _evaluate(_vstore(_vec("value"), pointer, offset=64 * i))
+    else:
+        store = _evaluate(_vstore(_vec("value"), _load(work, [_int(0), 64 * i])))
+    scoped_body = tirx.SeqStmt([assertion, store]) if access_position == "inside" else assertion
     if scope == "for_min":
         wrapper = tirx.For(j, unsafe, 0, tirx.ForKind.SERIAL, scoped_body)
     elif scope == "for_extent":
@@ -1528,10 +1619,18 @@ def test_descriptor_construction_with_body_assertion(scope):
         wrapper = tirx.AttrStmt(condition, "tl.assume", _int(0), scoped_body)
     else:
         wrapper = tirx.While(execute_body, scoped_body)
-    body = tirx.For(i, 0, 4, tirx.ForKind.SERIAL, wrapper)
-    result = _run(_sblock(body, work), params=[execute_body])
-    assert len(_vmi_calls(result, "tl.vmi.vstore")) == 1
-    _assert_no_raw_address(result)
+    tail = wrapper if access_position == "inside" else tirx.SeqStmt([wrapper, store])
+    body = tirx.For(i, 0, 4, tirx.ForKind.SERIAL, tail)
+    # An assertion may prove a store in its own scope. It must not prove a
+    # subsequent store, especially when a zero-trip loop or false predicate
+    # skips the assertion entirely (i == 3 would make the store out of bounds).
+    if access_position == "inside":
+        result = _run(_sblock(body, work), params=[execute_body])
+        assert len(_vmi_calls(result, "tl.vmi.vstore")) == 1
+        _assert_no_raw_address(result)
+    else:
+        with pytest.raises(tvm.error.InternalError, match="complete physical access envelope exceeds the descriptor"):
+            _run(_sblock(body, work), params=[execute_body])
 
 
 def test_cast_safe_in_guarded_scope_keeps_proof():

@@ -41,6 +41,7 @@ def test_fp8_private_array_vector_copy_compiles(dtype):
         (63, 64, 1, False, "int32"),
         (64, 64, 1, False, "int32"),
         (65, 64, 1, False, "int32"),
+        (8, 64, 64, False, "int32"),
         (131, 64, 3, False, "int32"),
         (131, 64, 3, True, "int32"),
         (259, 128, 1, False, "int32"),

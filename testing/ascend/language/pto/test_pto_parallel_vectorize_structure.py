@@ -780,6 +780,59 @@ def test_nondivisible_unit_builds_remaining_prefix_mask():
 
     fors = _collect(mod, lambda n: isinstance(n, tvm.tirx.For))
     assert [_as_int(f.extent) for f in fors] == [2], f"expected the Q=2 chunk loop, got {fors}"
+    # Both descriptors cover the active prefix. The load still reads all 128 lanes.
+    q = fors[0].loop_var
+    for index, width in enumerate((lanes, E - lanes)):
+        analyzer = tvm.arith.Analyzer()
+        analyzer.bind(q, tvm.tirx.IntImm(q.dtype, index))
+        for load in calls["tl.vmi.vload"]:
+            assert load.dtype.lanes == lanes
+            assert analyzer.can_prove_equal(load.args[0].args[1], width)
+        for store in calls["tl.vmi.vstore"]:
+            assert analyzer.can_prove_equal(store.args[1].args[1], width)
+
+
+@pytest.mark.pto
+@pytest.mark.parametrize("scheduled", [False, True], ids=["manual", "scheduled"])
+@pytest.mark.parametrize(
+    "slot, offset",
+    [(256, 0), (257, 1), (257, 2)],
+    ids=["aligned", "fits-padded-slot", "crosses-padded-slot"],
+)
+def test_versioned_vload_descriptor_uses_active_prefix(scheduled, slot, offset):
+    # The tail descriptor covers 22 elements even when a full load fits in the slot.
+    @T.prim_func
+    def main(A: T.Tensor((4, 264), "float32"), B: T.Tensor((4, 256), "float32")):
+        with T.Kernel(1):
+            a = T.alloc_shared((slot,) if scheduled else (2, slot), "float32")
+            b = T.alloc_shared((256,), "float32")
+            if scheduled:
+                T.annotate_buffer_versions({a: 2})
+            else:
+                T.annotate_manual_multi_buffer(a)
+            for t in T.Pipelined(4, num_stages=2):
+                if scheduled:
+                    T.copy(A[t, :slot], a)
+                else:
+                    T.copy(A[t, :slot], a[t % 2, :])
+                with T.SimdVF(lanes=128):
+                    for i in T.Parallel(150):
+                        if scheduled:
+                            b[i] = a[i + offset]
+                        else:
+                            b[i] = a[t % 2, i + offset]
+                T.copy(b[:150], B[t, :150])
+
+    mod, _ = _lower_capture(main)
+    (load,) = _vmi_calls(mod)["tl.vmi.vload"]
+    start, extent, _ = load.args[0].args
+    assert tuple(map(int, start.buffer.shape)) == (2, slot)
+    assert int(load.annotations["size"]) == 128
+    (chunk,) = _collect(mod, lambda node: isinstance(node, tvm.tirx.For) and node.loop_var.name == "q")
+    for index, width in enumerate((128, 22)):
+        analyzer = tvm.arith.Analyzer()
+        analyzer.bind(chunk.loop_var, tvm.tirx.IntImm(chunk.loop_var.dtype, index))
+        assert analyzer.can_prove_equal(extent, width)
 
 
 @pytest.mark.pto
@@ -1099,14 +1152,15 @@ def test_integer_shift_uses_data_dtype_and_tail_mask(dtype, right, varying_count
             T.copy(B, b)
             with T.SimdVF(lanes=64):
                 for i in T.Parallel(65):
-                    if varying_count:
-                        count = a[i] & T.Cast(dtype, 7)
-                    else:
-                        count = a[0] & T.Cast(dtype, 7)
-                    if right:
-                        b[i] = a[i] >> count
-                    else:
-                        b[i] = a[i] << count
+                    for j in T.serial(2):
+                        if varying_count:
+                            count = a[i] & T.Cast(dtype, 7)
+                        else:
+                            count = T.Cast(dtype, j * 8)
+                        if right:
+                            b[i] = a[i] >> count
+                        else:
+                            b[i] = a[i] << count
             T.copy(b, B)
 
     mod, _ = _lower_capture(main)

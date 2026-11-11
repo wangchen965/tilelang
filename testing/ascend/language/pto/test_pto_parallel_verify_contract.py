@@ -17,8 +17,9 @@ Covered contract:
 * 2D units pad only the selected dimension and keep the other extent;
 * a real (padded) row stride is accepted and buffer shapes are untouched;
 * lanes ``{64, 128, 256}`` are accepted and agree with the annotation;
-* the rejection diagnostics fire: gather access, invalid lanes, a missing or
-  invalid lane annotation, and hand-written VMI mixed with ``T.Parallel``.
+* gather accesses are accepted; rejection diagnostics cover invalid lanes,
+  a missing or invalid lane annotation, and hand-written VMI mixed with
+  ``T.Parallel``.
 """
 
 from __future__ import annotations
@@ -436,18 +437,62 @@ def test_2d_column_selection_pads_the_selected_dimension_only():
     assert _as_int(fragment.get_thread_size()) == lanes
 
 
+def _parameter_shape_kernel(n, shape):
+    @T.prim_func
+    def kernel(x_handle: T.handle, out: T.Tensor((1, 64), T.float32)):
+        x = T.match_buffer(x_handle, shape, T.float32)
+        with T.Kernel(1):
+            src = T.alloc_shared((2, 64), T.float32)
+            dst = T.alloc_shared((1, 64), T.float32)
+            T.copy(x[0, 0], src)
+            with T.SimdVF(lanes=64):
+                for j in T.Parallel(64):
+                    dst[0, j] = src[n % 2, j]
+            T.copy(dst, out)
+
+    return kernel
+
+
+@pytest.mark.pto
+@pytest.mark.parametrize("axis", [0, 1])
+def test_parallel_ub_index_uses_parameter_shape(axis):
+    n = T.dynamic("n")
+    shape = (n, 64) if axis == 0 else (2, n)
+    mod, _ = _lower_capture(_parameter_shape_kernel(n, shape))
+
+    # A different Var with the same name has no binding in the signature.
+    gv = mod.get_global_vars()[0]
+    func = mod[gv]
+    dim = next(buf.shape[axis] for buf in func.buffer_map.values() if buf.name == "x")
+    body = tvm.tirx.stmt_functor.substitute(func.body, {dim: tvm.tirx.Var("n", dim.dtype)})
+    with pytest.raises(tvm.error.InternalError, match="variable `n` is used but never defined"):
+        _run_verify_directly(tvm.IRModule({gv: func.with_body(body)}))
+
+
+@pytest.mark.pto
+def test_parallel_ub_index_uses_compound_parameter_shape():
+    n = T.dynamic("n")
+    _lower(_parameter_shape_kernel(n, (2 * (n + 1), 64)), target="pto")
+
+
+@pytest.mark.pto
+def test_compound_parameter_shape_requires_unique_binding():
+    n, m = T.dynamic("n"), T.dynamic("m")
+    with pytest.raises(tvm.error.InternalError, match="unable to solve variables"):
+        _lower(_parameter_shape_kernel(n, (n + m, 64)), target="pto")
+
+
 # ---------------------------------------------------------------------------
 # Rejection diagnostics
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.pto
-def test_gather_access_is_rejected():
+def test_gather_access_is_vectorized():
     E, lanes = 150, 128
-    _, error = _lower_capture(_k_gather(E, lanes), expect_error=True)
-    assert error is not None, "a gather access must be rejected"
-    message = str(error)
-    assert "continuous" in message or "pto_parallel_loop_layout" in message, f"expected a continuity/layout diagnostic, got: {message}"
+    mod, error = _lower_capture(_k_gather(E, lanes))
+    assert error is None
+    assert mod is not None
 
 
 @pytest.mark.pto

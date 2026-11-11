@@ -73,6 +73,28 @@ def test_floor_divmod_shares_division_for_unchanged_operands(operand_mode):
 
 
 @pytest.mark.pto
+def test_floor_divmod_does_not_share_across_scatter():
+    @T.prim_func
+    def main(A: T.Tensor((128,), "int32"), C: T.Tensor((128,), "int32")):
+        with T.Kernel(1):
+            idx = T.alloc_shared((128,), "int32")
+            y = T.alloc_shared((128,), "int32")
+            T.copy(A, idx)
+            with T.SimdVF(lanes=64):
+                for i in T.Parallel(128):
+                    idx[idx[i] % 129] = 258 + i
+                    y[i] = idx[i] // 129
+            T.copy(y, C)
+
+    mod = vectorized(main)
+    assert len(calls(mod, "tl.vmi.vscatter")) == 1
+    assert not calls(mod, "tl.vmi.vfloordivmod")
+    (remainder,) = calls(mod, "tl.vmi.vfloormod")
+    (quotient,) = calls(mod, "tl.vmi.vfloordiv")
+    assert not quotient.args[0].same_as(remainder.args[0])
+
+
+@pytest.mark.pto
 @pytest.mark.parametrize("keep_quotient", [False, True])
 def test_dead_bitwise_uses_do_not_keep_floor_results(keep_quotient):
     # Run the passes directly so earlier simplifications cannot remove the unused bind.
