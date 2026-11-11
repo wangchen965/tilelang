@@ -54,6 +54,49 @@ def test_point_write_uses_branch_mask(offset, dtype, inner_guard):
     assert store.args[-1].dtype.lanes == 128
 
 
+FP8_POINT_CASES = [
+    pytest.param(0, 128, id="zero"),
+    pytest.param(32, 128, id="aligned"),
+    pytest.param(None, 65568, id="dynamic"),
+]
+
+
+def masked_fp8_point(dtype, offset, size):
+    @T.prim_func
+    def main(X: T.Tensor((128,), dtype), Y: T.Tensor((size,), dtype), alpha: T.float32, k: T.int32):
+        with T.Kernel(1):
+            x = T.alloc_shared((128,), dtype)
+            y = T.alloc_shared((size,), dtype)
+            T.copy(X, x)
+            T.copy(Y, y)
+            with T.SimdVF(lanes=128):
+                for _ in T.Parallel(1):
+                    if alpha > 0:
+                        y[k if offset is None else offset] = x[0]
+            T.copy(y, Y)
+
+    return main
+
+
+@pytest.mark.parametrize("dtype", ["float8_e4m3fn", "float8_e5m2"])
+@pytest.mark.parametrize("offset,size", FP8_POINT_CASES)
+def test_masked_fp8_point_store(dtype, offset, size):
+    ops, values = lower_ops(masked_fp8_point(dtype, offset, size))
+    if offset is None:
+        (store,) = ops["tl.vmi.vscatter"]
+        assert "tl.vmi.vstore" not in ops
+        assert str(store.args[0].dtype) == "uint8x128"
+        assert values[store.args[0]].op.name == "tl.vmi.vinterpret_cast"
+        assert str(store.args[3].dtype) == "uint16x128"
+    else:
+        (store,) = ops["tl.vmi.vstore"]
+        assert "tl.vmi.vscatter" not in ops
+        assert str(store.args[0].dtype) == f"{dtype}x128"
+        assert int(store.args[1].args[0].indices[0]) == offset
+    assert values[store.args[-1]].op.name == "tl.vmi.vand"
+    assert store.args[-1].dtype.lanes == 128
+
+
 def comparison_kernel(dtype, cmp):
     @T.prim_func
     def main(X: T.Tensor((128,), dtype), Y: T.Tensor((256,), "int32"), k: T.int32):
@@ -345,8 +388,9 @@ def test_masked_point_offset_window(offset):
 
     ops, values = lower_ops(main)
     (scatter,) = ops["tl.vmi.vscatter"]
-    assert int(scatter.args[2]) == offset - 3
-    assert int(values[scatter.args[3]].args[0]) == 3
+    base, offsets = scatter.args[2:4]
+    assert str(offsets.dtype) == "uint16x128"
+    assert int(base) + int(tvm.arith.Analyzer().simplify(values[offsets].args[0])) == offset
 
 
 def cross_unit_cast(lanes, n):

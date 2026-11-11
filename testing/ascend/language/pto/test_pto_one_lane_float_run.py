@@ -10,9 +10,11 @@ from testing.ascend.language.pto.test_pto_one_lane_masks import (
     shared_condition,
     selected_float,
     CROSS_UNIT_CASES,
+    FP8_POINT_CASES,
     cross_unit_cast,
     cast_kernel,
     comparison_kernel,
+    masked_fp8_point,
     masked_point,
     nested_kernel,
     nested_cast_kernel,
@@ -82,6 +84,24 @@ def test_point_branch_writeback(offset, dtype, inner_guard):
             expected[offset] = 6
         kernel(x, out, scale, flag)
         torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("dtype", ["float8_e4m3fn", "float8_e5m2"])
+@pytest.mark.parametrize("offset,size", FP8_POINT_CASES)
+def test_masked_fp8_point_writeback(dtype, offset, size):
+    kernel = tilelang.compile(masked_fp8_point(dtype, offset, size), target="pto")
+    td = getattr(torch, dtype)
+    source = torch.arange(128, dtype=torch.uint8) + 0xBD
+    x = source.view(td).npu()
+    # The two dynamic targets have identical low 16 bits.
+    for k in [3, 65539] if offset is None else [offset]:
+        for alpha in (1.0, -1.0):
+            expected = torch.arange(size, dtype=torch.uint8)
+            out = expected.view(td).npu()
+            if alpha > 0:
+                expected[k] = source[0]
+            kernel(x, out, alpha, k)
+            assert torch.equal(out.cpu().view(torch.uint8), expected)
 
 
 @pytest.mark.parametrize("dtype", ["float16", "bfloat16", "float32"])
@@ -209,6 +229,18 @@ def test_bound_cast_in_parallel(rounding, shifts):
         out = torch.zeros(128, dtype=torch.int32).npu()
         kernel(x, out, alpha)
         torch.testing.assert_close(out.cpu(), torch.arange(128, dtype=torch.int32) + shift, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("rounding,shifts", [("rp", (2, -1)), ("", (1, -1)), ("rm", (1, -2))])
+def test_bound_gather_rounding_run(rounding, shifts):
+    from testing.ascend.language.pto.test_pto_simdvf_scalar_consumers import bound_gather_kernel
+
+    kernel = tilelang.compile(bound_gather_kernel(rounding), target="pto")
+    data = torch.arange(1, 129, dtype=torch.float32)
+    for alpha, shift in zip((1.25, -1.25), shifts):
+        out = torch.empty_like(data).npu()
+        kernel(data.npu(), out, alpha)
+        torch.testing.assert_close(out.cpu(), torch.roll(data, -shift), rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("lanes", [64, 128, 256])

@@ -7,6 +7,7 @@ import torch
 from testing.ascend.language.pto.test_pto_parallel_scalar_slots import (
     counter_kernel,
     integer_row_kernel,
+    local_row_kernel,
     masked_counter_kernel,
     scalar_address_kernel,
     slot_kernel,
@@ -53,6 +54,15 @@ def test_integer_row_uses_current_base():
     for step in (2, 1, 4):
         kernel(x.npu(), out, step)
         assert torch.equal(out.cpu(), x[torch.arange(4) // step])
+
+
+def test_private_row_between_units_preserves_inactive_lanes():
+    kernel = tilelang.compile(local_row_kernel(private=True), target="pto", out_idx=1)
+    x = torch.arange(256, dtype=torch.int32).reshape(2, 128)
+    # Only lane zero changed its row in the preceding T.Parallel(1).
+    expected = x[0].clone()
+    expected[0] = x[1, 0]
+    assert torch.equal(kernel(x.npu()).cpu(), expected)
 
 
 @pytest.mark.parametrize("n", [1, 128])

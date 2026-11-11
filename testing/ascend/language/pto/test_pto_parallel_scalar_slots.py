@@ -189,8 +189,7 @@ def test_captured_variable_write(n, alias):
         _lower_capture(main)
 
 
-@pytest.mark.parametrize("private", [False, True])
-def test_invalid_local_row(private):
+def local_row_kernel(private):
     @T.prim_func
     def main(X: T.Tensor((2, 128), "int32"), Y: T.Tensor((128,), "int32")):
         with T.Kernel(1):
@@ -207,9 +206,18 @@ def test_invalid_local_row(private):
                     y[j] = x[row[0], j]
             T.copy(y, Y)
 
-    reason = "requires a scalar, got a lane-private value" if private else "requires shape"
-    with pytest.raises(tvm.error.InternalError, match=reason):
-        _lower_capture(main)
+    return main
+
+
+def test_invalid_local_row_shape():
+    with pytest.raises(tvm.error.InternalError, match="requires shape"):
+        _lower_capture(local_row_kernel(private=False))
+
+
+def test_private_row_between_units_uses_gather():
+    mod, _ = _lower_capture(local_row_kernel(private=True))
+    ops = _vmi_calls(mod)
+    assert len(ops["tl.vmi.vgather"]) == 1 and "tl.vmi.vload" not in ops
 
 
 def masked_counter_kernel(n):

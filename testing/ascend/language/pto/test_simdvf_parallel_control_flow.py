@@ -643,24 +643,29 @@ def test_conditional_offset_destination_keeps_its_masked_store():
 
 
 @pytest.mark.pto
-def test_conditional_interleaved_destination_is_rejected():
+def test_conditional_interleaved_destination_uses_masked_scatter():
     E, lanes = 150, 128
 
     @T.prim_func
-    def main(A: T.Tensor((E,), "float32"), Y: T.Tensor((2 * E,), "float32")):
+    def main(A: T.Tensor((256,), "float32"), Y: T.Tensor((2 * E,), "float32")):
         with T.Kernel(1):
-            a = T.alloc_shared((E,), "float32")
+            a = T.alloc_shared((256,), "float32")
             y = T.alloc_shared((2 * E,), "float32")
             T.copy(A, a)
+            T.copy(Y, y)
             with T.SimdVF(lanes=lanes):
                 for i in T.Parallel(E):
                     if a[i] > 0:
                         y[2 * i] = a[i]
             T.copy(y, Y)
 
-    _, error = _lower_capture(main, expect_error=True)
-    assert error is not None, "an interleaved conditional destination must be rejected"
-    assert "continuous" in str(error) or "cannot prove" in str(error), f"expected an address diagnostic, got: {error}"
+    stages, _ = _lower_capture(main)
+    mod = stages["vectorize"]
+    (scatter,) = _vmi_calls(mod)["tl.vmi.vscatter"]
+    parent, condition = _mask_and_parts(scatter.args[-1], mod)
+    assert parent.same_as(_single_root_mask(mod, lanes))
+    assert _call_name(_resolve_var(condition, mod)) in ("tl.vmi.vcmp", "tl.vmi.vcmps")
+    _assert_no_read_back(mod, "y")
 
 
 @pytest.mark.pto
@@ -690,13 +695,8 @@ def test_2d_outer_vectorized_conditional_write_uses_a_branch_mask():
     _assert_no_read_back(stages["vectorize"], "c")
 
 
-# ---------------------------------------------------------------------------
-# Diagnostics
-# ---------------------------------------------------------------------------
-
-
 @pytest.mark.pto
-def test_lane_uniform_store_is_rejected():
+def test_lane_uniform_store_broadcasts_offset_under_branch_mask():
     E, lanes = 128, 128
 
     @T.prim_func
@@ -705,15 +705,28 @@ def test_lane_uniform_store_is_rejected():
             a = T.alloc_shared((E,), "float32")
             b = T.alloc_shared((E,), "float32")
             T.copy(A, a)
+            T.copy(B, b)
             with T.SimdVF(lanes=lanes):
                 for i in T.Parallel(E):
-                    if i < E // 2:
+                    if i == 7:
                         b[0] = a[i]
             T.copy(b, B)
 
-    _, error = _lower_capture(main, expect_error=True)
-    assert error is not None, "a lane-uniform store must stay rejected at this stage"
-    assert "lane-uniform" in str(error), f"expected the lane-uniform rejection, got: {error}"
+    stages, _ = _lower_capture(main)
+    mod = stages["vectorize"]
+    (scatter,) = _vmi_calls(mod)["tl.vmi.vscatter"]
+    offset = _resolve_var(scatter.args[-2], mod)
+    assert _is_vmi_call(offset, "vbrc") and int(offset.args[0]) == 0
+    parent, condition = _mask_and_parts(scatter.args[-1], mod)
+    assert parent.same_as(_single_root_mask(mod, lanes))
+    compare = _resolve_var(condition, mod)
+    assert _is_vmi_call(compare, "vcmps") and int(compare.args[1]) == 7 and compare.args[3].value == "eq"
+    assert not _vstores(mod)
+
+
+# ---------------------------------------------------------------------------
+# Diagnostics
+# ---------------------------------------------------------------------------
 
 
 @pytest.mark.pto

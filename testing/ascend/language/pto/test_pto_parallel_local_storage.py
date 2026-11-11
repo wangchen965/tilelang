@@ -101,7 +101,7 @@ def test_standalone_slot_lifetime(reset):
     assert all(any(s.same_as(t) for t in nodes(outer, tx.BufferStore)) for s in stores)
 
 
-def row_kernel(array, dims, site, invalid=None):
+def row_kernel(array, dims, site, promotion=None):
     size = dims * 64
 
     @T.prim_func
@@ -140,10 +140,10 @@ def row_kernel(array, dims, site, invalid=None):
                             b[j * 64 + i] = a[saved * size + j * 64 + i]
                         else:
                             b[j * 64 + i] = a[(row[0] if array else row) * size + j * 64 + i]
-                if invalid == "point":
+                if promotion == "point":
                     if alpha > 0:
                         row[0] = 1
-                elif invalid == "vector":
+                elif promotion == "vector":
                     for _i in T.Parallel(1):
                         row[0] = 1
             T.copy(b, B)
@@ -163,8 +163,16 @@ def test_scalar_address(array, dims, site):
 
 @pytest.mark.parametrize("site", ["before", "inside", "direct"])
 @pytest.mark.parametrize("kind", ["point", "vector"])
-def test_reject_later_promotion_in_address(site, kind):
-    _reject(row_kernel(True, 1, site, kind), "requires a scalar")
+def test_later_promotion_in_address(site, kind):
+    kernel = row_kernel(True, 1, site, kind)
+    # A full-width local can supply gather offsets when read inside the unit.
+    # A Bind captured before the unit still requires a scalar base here.
+    if kind == "point" or site == "before":
+        _reject(kernel, "requires a scalar")
+        return
+    stages, _ = lower_capture(kernel)
+    mod = stages["vectorize"]
+    assert len(_ops(mod, "vgather")) == 1 and not _ops(mod, "vload")
 
 
 OFFSET_CASES = ["add", "constant", "runtime", "compound", "nested", "before", "inner", "outer"]
@@ -233,14 +241,14 @@ def test_bound_scalar_offset(array, case):
 @pytest.mark.parametrize(
     "case, reason",
     [
-        ("varying", "loaded value"),
-        ("indirect", "loaded value"),
-        ("stride", "cannot prove"),
+        ("varying", None),
+        ("indirect", None),
+        ("stride", None),
         ("point", "requires a scalar"),
-        ("vector", "requires a scalar"),
+        ("vector", None),
     ],
 )
-def test_invalid_bound_offset(case, reason):
+def test_bound_offset_legality(case, reason):
     @T.prim_func
     def main(A: T.Tensor((192,), "int32"), B: T.Tensor((64,), "int32"), start: T.int32, alpha: T.float32):
         with T.Kernel(1):
@@ -266,7 +274,16 @@ def test_invalid_bound_offset(case, reason):
                         row = 1
             T.copy(b, B)
 
-    _reject(main, reason)
+    if reason:
+        _reject(main, reason)
+    else:
+        stages, _ = lower_capture(main)
+        mod = stages["vectorize"]
+        if case == "indirect":
+            assert len(_ops(mod, "vload")) == 1
+            assert not _ops(mod, "vgather")
+        else:
+            assert len(_ops(mod, "vgather")) == 1
 
 
 def vector_writeback_kernel(array, dtype, bind):

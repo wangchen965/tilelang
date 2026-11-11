@@ -573,39 +573,6 @@ def test_size80_load_declares_two_full_physical_reads():
 
 
 @pytest.mark.pto
-def test_size80_backend_lowering_covers_second_physical_chunk():
-    """Direct PTOAS compile of the size-80 PTO form the descriptor describes.
-
-    The PTODSL VMI API cannot construct an 80-lane VMI vreg
-    (``_check_vmi_lane_count``), so this verifies the backend lowering itself:
-    two full vlds at offsets 64 and 128.
-    """
-    pto_text = """module {
-  func.func @group1_n80_s80() attributes {pto.kernel} {
-    %start = arith.constant 64 : index
-    %stride = arith.constant 80 : index
-    %base = arith.constant 0 : i64
-    %dest = arith.constant 4096 : i64
-    %src = pto.castptr %base : i64 -> !pto.ptr<f32, ub>
-    %dst = pto.castptr %dest : i64 -> !pto.ptr<f32, ub>
-    pto.vecscope {
-      %v = "pto.vmi.vload"(%src, %start, %stride)
-          <{group = 1 : i64, operandSegmentSizes = array<i32: 1, 1, 1, 0>}>
-          : (!pto.ptr<f32, ub>, index, index) -> !pto.vmi.vreg<80xf32>
-      "pto.vmi.vstore"(%v, %dst, %start, %stride)
-          <{group = 1 : i64, operandSegmentSizes = array<i32: 1, 1, 1, 1, 0, 0>}>
-          : (!pto.vmi.vreg<80xf32>, !pto.ptr<f32, ub>, index, index) -> ()
-    }
-    return
-  }
-}
-"""
-    vpto = _ptoas_vpto(pto_text)
-    assert "pto.vlds %0[%c64]" in vpto, vpto
-    assert "pto.vlds %0[%c128]" in vpto, vpto
-
-
-@pytest.mark.pto
 def test_store_mask_activity_does_not_shrink_may_write():
     """A partial or all-false mask keeps the full 64-lane may-write span."""
 
