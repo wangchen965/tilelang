@@ -2979,8 +2979,13 @@ void CodeGenTileLangPTO::EmitBufferAllocation(const Buffer &buffer) {
       // Keep vector-register slots as independent Python names.  PTOAS's AST
       // liveness analysis tracks Name stores as scf.for iter_args, but cannot
       // treat list subscript assignments as loop-carried SSA values.
+      const std::string initial =
+          IsVmiLocalRegisterBuffer(buffer.get())
+              ? "pto.vmi.vreg(" + std::to_string(buffer->dtype.lanes()) + ", " +
+                    DataTypeName(elem) + ")"
+              : "None";
       for (int64_t i = 0; i < opt_size.value(); ++i) {
-        stream << vid << "_tl_slot_" << i << " = None\n";
+        stream << vid << "_tl_slot_" << i << " = " << initial << "\n";
         if (i + 1 < opt_size.value()) {
           PrintIndent();
         }
@@ -8911,6 +8916,15 @@ void CodeGenTileLangPTO::VisitStmt_(const BufferStoreNode *op) {
   }
 
   std::string value = RemoveOutermostParentheses(PrintExpr_(op->value));
+  if (!inside_simtvf_body_ && ScopeOfBuffer(op->buffer.get()) == "local" &&
+      op->buffer->dtype.is_scalar()) {
+    // Lists must retain the authored scalar element type, including rounding
+    // at the store. Later VMI broadcasts infer their type from this value.
+    bool literal = op->value.as<IntImmNode>() || op->value.as<FloatImmNode>();
+    value = literal ? WrapTypedConst(value, op->buffer->dtype, true)
+                    : ScalarCastExpr(value, op->buffer->dtype,
+                                     "PTO scalar local array store");
+  }
   PrintIndent();
   EmitScalarStore(op->buffer.get(), value, op->indices[0]);
 }

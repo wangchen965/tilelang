@@ -291,8 +291,30 @@ public:
     for (const Var &parameter : f->params) {
       mutator.parameters_.insert(parameter);
     }
+    mutator.storage_.Build(f->body);
+    mutator.storage_.ValidateOwnerUses(f->body);
     PrimFuncNode *fptr = f.CopyOnWrite();
     fptr->body = mutator.VisitStmt(f->body);
+    class RemoveOld : public StmtMutator {
+    public:
+      explicit RemoveOld(const pto::ParallelStorageQuery &q) : q(q) {}
+      Stmt VisitStmt_(const SBlockNode *op) final {
+        SBlock b = Downcast<SBlock>(StmtMutator::VisitStmt_(op));
+        Array<Buffer> kept;
+        for (const Buffer &buf : b->alloc_buffers)
+          if (!q.IsPrivate(buf->data))
+            kept.push_back(buf);
+        b.CopyOnWrite()->alloc_buffers = kept;
+        return b;
+      }
+      Stmt VisitStmt_(const AllocBufferNode *op) final {
+        if (q.IsPrivate(op->buffer->data))
+          return Evaluate(0);
+        return GetRef<Stmt>(op);
+      }
+      const pto::ParallelStorageQuery &q;
+    };
+    fptr->body = RemoveOld(mutator.storage_)(fptr->body);
     return GetRef<PrimFunc>(fptr);
   }
 
@@ -412,7 +434,16 @@ private:
     // emitted, is visible to every unit.
     for (size_t i = 0; i < scan.units.size(); ++i) {
       Stmt converted = ConvertUnit(scan.units[i], mappings[i]);
-      new_region = ReplaceStmt(new_region, scan.units[i], converted);
+      Array<Stmt> declarations;
+      for (const Buffer &old : storage_.PrivateAllocations(scan.units[i])) {
+        declarations.push_back(AllocBuffer(
+            promoted_.at(old->data),
+            {{attr::kVmiAllocKind,
+              String(old.scope() == "local.var" ? "data" : "data_array")}}));
+      }
+      declarations.push_back(converted);
+      new_region = ReplaceStmt(new_region, scan.units[i],
+                               SeqStmt::Flatten(declarations));
     }
     return new_region;
   }
@@ -861,6 +892,17 @@ private:
     // source of truth for lanes, the mask plan and the body conversion
     // (see InvertPtoLaneLayout).
     // Reset per-unit conversion state.
+    current_unit_ = loop;
+    promoted_.clear();
+    for (const Buffer &old : storage_.PrivateAllocations(loop)) {
+      storage_.CheckStorageV1(old);
+      Buffer b = decl_buffer(old->shape, old->dtype.with_lanes(mapping.lanes),
+                             old->name + "_v", old.scope());
+      auto *w = b.CopyOnWrite();
+      w->strides = old->strides;
+      w->elem_offset = old->elem_offset;
+      promoted_.emplace(old->data, b);
+    }
     bind_env_.clear();
     value_map_.clear();
     floor_groups_.clear();
@@ -1228,6 +1270,11 @@ private:
   }
 
   void ConvertBody(const Stmt &body, Array<Stmt> *out) {
+    if (const auto *alloc = body.as<AllocBufferNode>()) {
+      ICHECK(storage_.Classify(alloc->buffer, current_unit_) ==
+             pto::StorageClass::kPrivate);
+      return;
+    }
     if (const auto *seq = body.as<SeqStmtNode>()) {
       for (const auto &s : seq->seq) {
         ConvertBody(s, out);
@@ -1253,10 +1300,37 @@ private:
       // The access is unconditional within the current branch's active mask.
       Array<Stmt> pre;
       PrimExpr value = ConvertExpr(store->value, &pre);
+      auto kind = storage_.Classify(store->buffer, current_unit_);
+      if (kind == pto::StorageClass::kPrivate) {
+        auto slot = storage_.ResolveSlot(store->buffer, store->indices,
+                                         &analyzer_, bind_env_);
+        Buffer target = promoted_.at(store->buffer->data);
+        if (value.dtype().lanes() == 1)
+          value = BroadcastToLanes("vbrc_val", value, &pre);
+        ICHECK(value.dtype() == target->dtype)
+            << "PTO private Store dtype/lanes mismatch";
+        Array<PrimExpr> indices{IntImm(DataType::Int(32), slot.slot)};
+        if (!active_mask_.same_as(mask_var_)) {
+          // Register writes replace every lane. Preserve the previous value
+          // on lanes outside a conditional arm, including its sibling arm.
+          PrimExpr previous =
+              EmitBind("local_snapshot", BufferLoad(target, indices), &pre);
+          value = EmitSelectValues(active_mask_, value, previous, &pre);
+        }
+        for (const Stmt &stmt : pre)
+          out->push_back(stmt);
+        InvalidateFloorReads(store->buffer->data);
+        out->push_back(BufferStore(target, value, indices));
+        return;
+      }
+      ICHECK(kind != pto::StorageClass::kExternal)
+          << "PTO external ordinary storage write";
       auto access = pto_analysis::AnalyzeBufferAccess(
           store->buffer, store->indices, /*is_write=*/true, loop_var_,
           CurrentMapping(), &analyzer_, bind_env_);
-      if (access.pattern == pto_analysis::AccessPattern::kContinuous) {
+      if (access.pattern == pto_analysis::AccessPattern::kContinuous ||
+          (access.pattern == pto_analysis::AccessPattern::kLaneUniform &&
+           unit_mapping_.logical_extent == 1)) {
         if (value.dtype().lanes() == 1) {
           value = BroadcastToLanes("vbrc_val", value, &pre);
         }
@@ -1472,6 +1546,18 @@ private:
   // ------------------------------------------------------------------
   PrimExpr ConvertExpr(const PrimExpr &expr, Array<Stmt> *pre) {
     if (const auto *load = expr.as<BufferLoadNode>()) {
+      auto kind = storage_.Classify(load->buffer, current_unit_);
+      if (kind == pto::StorageClass::kPrivate ||
+          kind == pto::StorageClass::kExternal) {
+        auto slot = storage_.ResolveSlot(load->buffer, load->indices,
+                                         &analyzer_, bind_env_);
+        Buffer buffer = kind == pto::StorageClass::kPrivate
+                            ? promoted_.at(load->buffer->data)
+                            : storage_.Allocation(load->buffer->data);
+        return EmitBind(
+            "local_snapshot",
+            BufferLoad(buffer, {IntImm(DataType::Int(32), slot.slot)}), pre);
+      }
       auto access = pto_analysis::AnalyzeBufferAccess(
           load->buffer, load->indices, /*is_write=*/false, loop_var_,
           CurrentMapping(), &analyzer_, bind_env_);
@@ -2123,6 +2209,7 @@ private:
   // Broadcast a lane-uniform scalar to the current lane count (vbrc).
   PrimExpr BroadcastToLanes(const char *tag, const PrimExpr &scalar,
                             Array<Stmt> *pre) {
+    pto_analysis::CheckBroadcastDType(scalar.dtype(), tag);
     return EmitBind(
         tag,
         Call(VectorDType(scalar.dtype(), lanes_), VmiOp("vbrc"), {scalar},
@@ -2137,6 +2224,9 @@ private:
     return result;
   }
 
+  pto::ParallelStorageQuery storage_;
+  For current_unit_;
+  std::unordered_map<Var, Buffer, ObjectPtrHash, ObjectPtrEqual> promoted_;
   arith::Analyzer analyzer_;
   Var shared_mask_; // one full mask per VF, shared by all units
 

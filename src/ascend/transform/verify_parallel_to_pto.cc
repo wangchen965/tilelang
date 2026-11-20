@@ -51,6 +51,8 @@ namespace {
 class VerifyParallelToPTOImpl : public StmtExprVisitor {
 public:
   void Verify(const PrimFunc &f) {
+    storage_.Build(f->body);
+    storage_.ValidateOwnerUses(f->body);
     // The definition environment starts at function entry with
     // the params and the buffer data pointers. Every other definition is
     // registered at its lexical position during the traversal below and
@@ -67,6 +69,9 @@ public:
   }
 
 private:
+  pto::ParallelStorageQuery storage_;
+  For current_unit_;
+
   // Function-level pre-scan for AllocBuffer nodes carrying the
   // tirx.volatile annotation. Presence of the annotation marks the
   // allocation volatile (PTO codegen semantics:
@@ -296,12 +301,16 @@ private:
             << buffer->name << "` has scope global); stage through UB first";
         parent_->Fail("memory access", oss.str());
       }
-      // The remaining scopes only support UB accesses. local /
-      // shared.l1 (L1) and other scopes are rejected.
-      if (scope != "shared" && scope != "shared.dyn") {
+      // Support UB and ordinary local storage under the private / external
+      // read-only contracts checked below. local.fragment, shared.l1 (L1)
+      // and other scopes are rejected.
+      if (scope != "shared" && scope != "shared.dyn" && scope != "local" &&
+          scope != "local.var") {
         std::ostringstream oss;
         oss << "buffer `" << buffer->name << "` has scope `" << scope
-            << "`; only UB (shared/shared.dyn) accesses are supported";
+            << "`; supported scopes are UB (shared/shared.dyn) and ordinary "
+               "local storage (local/local.var), subject to private or "
+               "external read-only storage contracts";
         parent_->Fail("memory access", oss.str());
       }
       if (!pto_analysis::IsSupportedElementDType(buffer->dtype)) {
@@ -535,7 +544,13 @@ private:
                     "nested blocks inside T.Parallel are not yet "
                     "supported");
     }
-    void VisitStmt_(const AllocBufferNode *) final {
+    void VisitStmt_(const AllocBufferNode *op) final {
+      if (parent_->storage_.Classify(op->buffer, parent_->current_unit_) ==
+          pto::StorageClass::kPrivate) {
+        parent_->storage_.CheckStorageV1(op->buffer);
+        external_defs_.insert(op->buffer->data.get());
+        return;
+      }
       parent_->Fail("loop structure",
                     "buffer allocation inside T.Parallel is not yet "
                     "supported");
@@ -580,7 +595,14 @@ private:
       // cast plans, operation types, lane classification). The access itself is
       // checked against the layout; a store does not become supported just
       // because the enclosing If/Serial is supported.
-      CheckComputeValue(op->value, "store value");
+      auto rhs_use = CheckComputeValue(op->value, "store value");
+      auto kind =
+          parent_->storage_.Classify(op->buffer, parent_->current_unit_);
+      if (rhs_use == pto_analysis::LaneUse::kUniform &&
+          (kind == pto::StorageClass::kPrivate ||
+           kind == pto::StorageClass::kUB))
+        pto_analysis::CheckBroadcastDType(
+            op->value.dtype(), "store to " + std::string(op->buffer->name));
       VerifyAccess(op->buffer, op->indices, /*is_write=*/true, op->predicate);
       if (op->predicate.defined()) {
         VisitExpr(op->predicate.value());
@@ -601,6 +623,8 @@ private:
     // definition environment, classification cache and guards.
     pto_analysis::LaneUseContext MakeLaneUseContext() {
       pto_analysis::LaneUseContext ctx;
+      ctx.storage = &parent_->storage_;
+      ctx.unit = parent_->current_unit_;
       ctx.loop_var = loop_var_;
       ctx.serial_var = serial_var_;
       ctx.mapping = mapping_;
@@ -759,6 +783,17 @@ private:
           check(sel->condition);
           check(sel->true_value);
           check(sel->false_value);
+          auto ctx = MakeLaneUseContext();
+          std::string why;
+          if (pto_analysis::AnalyzeLaneUse(e, &ctx, &why) ==
+              pto_analysis::LaneUse::kVarying) {
+            for (const PrimExpr &arm : {sel->true_value, sel->false_value}) {
+              if (pto_analysis::AnalyzeLaneUse(arm, &ctx, &why) ==
+                  pto_analysis::LaneUse::kUniform) {
+                pto_analysis::CheckBroadcastDType(arm.dtype(), "Select arm");
+              }
+            }
+          }
           return;
         }
         if (const auto *notn = e.as<NotNode>()) {
@@ -976,6 +1011,10 @@ private:
         parent_->Fail("dtype", oss.str());
       }
       if (vector_op) {
+        if (a == pto_analysis::LaneUse::kUniform)
+          pto_analysis::CheckBroadcastDType(lhs.dtype(), op_name);
+        if (b == pto_analysis::LaneUse::kUniform)
+          pto_analysis::CheckBroadcastDType(rhs.dtype(), op_name);
         // The node emits a VMI op: apply the operation matrix.
         if (!pto_analysis::IsSupportedVectorBinaryOp(op_name, dtype)) {
           std::ostringstream oss;
@@ -1093,6 +1132,15 @@ private:
                             "load/store is not yet supported");
         }
       }
+      auto kind = parent_->storage_.Classify(buffer, parent_->current_unit_);
+      if (kind == pto::StorageClass::kPrivate ||
+          kind == pto::StorageClass::kExternal) {
+        parent_->storage_.ResolveSlot(buffer, indices, &analyzer_, bind_env_);
+        if (is_write && kind == pto::StorageClass::kExternal)
+          parent_->Fail("memory access", "external ordinary storage write: " +
+                                             std::string(buffer->name));
+        return;
+      }
       try {
         auto access = pto_analysis::AnalyzeBufferAccess(
             buffer, indices, is_write, loop_var_, mapping_, &analyzer_,
@@ -1106,8 +1154,8 @@ private:
           parent_->Fail("memory access", oss.str());
         }
         if (access.pattern == pto_analysis::AccessPattern::kLaneUniform &&
-            is_write) {
-          // Lane-uniform is only a load pattern.
+            is_write && mapping_.logical_extent != 1) {
+          // A singleton store has only one active lane.
           std::ostringstream oss;
           oss << "buffer `" << buffer->name
               << "`: lane-uniform stores are not yet supported";
@@ -1314,6 +1362,26 @@ private:
   // Per-unit checks (structure, ranges, layout)
   // ------------------------------------------------------------------
   void VerifyUnit(const For &unit, int64_t lanes, size_t unit_index) {
+    current_unit_ = unit;
+    for (const Buffer &buffer : storage_.PrivateAllocations(unit)) {
+      storage_.CheckStorageV1(buffer);
+      ICHECK(pto_analysis::IsSupportedElementDType(buffer->dtype) &&
+             !buffer->dtype.is_bool())
+          << "PTO Parallel unsupported private allocation dtype "
+          << buffer->dtype << " for " << buffer->name;
+      if (buffer.scope() == "local.var")
+        pto_analysis::CheckBroadcastDType(buffer->dtype,
+                                          "default zero initialization of " +
+                                              std::string(buffer->name));
+      Buffer promoted = buffer;
+      promoted.CopyOnWrite()->dtype = buffer->dtype.with_lanes(lanes);
+      if (buffer.scope() == "local.var")
+        vmi::ValidateDataSlot(promoted.get(),
+                              "PTO Parallel private allocation");
+      else
+        vmi::ValidateDataArray(promoted.get(),
+                               "PTO Parallel private allocation");
+    }
     // Full per-unit context for diagnostics.
     {
       std::ostringstream oss;

@@ -820,7 +820,7 @@ def test_unsupported_control_flow_is_rejected(kind, diagnostic):
 
 
 @pytest.mark.pto
-def test_per_lane_scalar_inside_a_unit_is_rejected():
+def test_per_lane_scalar_inside_a_unit_is_promoted():
     E, lanes = 150, 64
 
     @T.prim_func
@@ -836,9 +836,9 @@ def test_per_lane_scalar_inside_a_unit_is_rejected():
                     y[i] = t
             T.copy(y, Y)
 
-    _, error = _lower_capture(main, expect_error=True)
-    assert error is not None, "a per-lane scalar must be rejected"
-    assert "only UB (shared/shared.dyn) accesses are supported" in str(error), f"expected the scope diagnostic, got: {error}"
+    stages, error = _lower_capture(main)
+    assert error is None
+    assert "tl.vmi.vload" in _vmi_call_names(stages["vectorize"])
 
 
 def _view_over_bound_pointer(func, tag="alias"):

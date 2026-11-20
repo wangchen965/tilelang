@@ -392,17 +392,21 @@ def _k_float_scalar_bind_minmax(dtype, op):
     return main
 
 
-def _k_float_constant_minmax(dtype, op):
+def _k_float_constant_minmax(dtype, op, *, cast_to_f16=False):
     value_dtype = getattr(T, dtype)
+    out_dtype = "float16" if cast_to_f16 else dtype
     mm = _minmax(op)
 
     @T.prim_func
-    def main(Out: T.Tensor((_E,), dtype)):
+    def main(Out: T.Tensor((_E,), out_dtype)):
         with T.Kernel(1):
-            out = T.alloc_shared((_E,), dtype)
+            out = T.alloc_shared((_E,), out_dtype)
             with T.SimdVF(lanes=_LANES):
                 for i in T.Parallel(_E):
-                    out[i] = mm(value_dtype(1.0), value_dtype(2.0))
+                    if cast_to_f16:
+                        out[i] = _to_f16(mm(value_dtype(1.0), value_dtype(2.0)))
+                    else:
+                        out[i] = mm(value_dtype(1.0), value_dtype(2.0))
             T.copy(out, Out)
 
     return main
@@ -791,10 +795,14 @@ def test_runtime_fp8_minmax_mixed_forms_are_rejected(dtype, shape):
 @pytest.mark.parametrize("dtype", ["float8_e4m3fn", "float8_e5m2"])
 @pytest.mark.parametrize("op", ["min", "max"])
 def test_fp8_minmax_constant_pair_is_not_rejected_by_runtime_rule(dtype, op):
-    """Pure constants keep the existing constant handling, not the runtime rule."""
-    stages, error = _lower_capture(_k_float_constant_minmax(dtype, op))
+    """The constant pair folds, but broadcasting the result requires a supported dtype."""
+    stages, error = _lower_capture(_k_float_constant_minmax(dtype, op, cast_to_f16=True))
     assert error is None
     assert "verify_output" in stages and "vectorize" in stages
+
+    stages, error = _lower_capture(_k_float_constant_minmax(dtype, op), expect_error=True)
+    assert "verify_input" in stages and "verify_output" not in stages
+    assert f"unsupported scalar-to-vector broadcast dtype {dtype}" in str(error)
 
 
 @pytest.mark.parametrize("dtype", ["float8_e4m3fn", "float8_e5m2"])

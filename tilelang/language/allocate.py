@@ -109,6 +109,10 @@ def alloc_var(dtype: DType, init: PrimExpr | int | float | None = None) -> Buffe
     Returns:
         T.Buffer: A TVM buffer object allocated as a single-element ``local.var``.
     """
+    return _alloc_var(dtype, init)
+
+
+def _alloc_var(dtype, init, *, register=None):
     if isinstance(init, str):
         raise TypeError(
             f"T.alloc_var does not accept a string initializer or scope ({init!r}); "
@@ -120,6 +124,8 @@ def alloc_var(dtype: DType, init: PrimExpr | int | float | None = None) -> Buffe
         dtype = _dtypes.int64
 
     buffer = _with_span(T.sblock_alloc_buffer([1], dtype, scope="local.var"))
+    if register is not None:
+        register(buffer, init is None)
     if init is not None:
         # Always use T.buffer_store for reliable initialisation across all
         # backends.  The sblock_attr("tl.local_var_init") path feeds into the
