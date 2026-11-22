@@ -252,8 +252,25 @@ public:
     const size_t allocation_mark = active_allocations_.size();
     BufferVersionMap saved_versions = buffer_versions_;
     IRVisitorWithAnalyzer::VisitStmt(stmt);
+    if (InsidePtoSimdVF()) {
+      auto &results = pto_simd_ctx_stack_.back().values.results;
+      for (size_t i = allocation_mark; i < active_allocations_.size(); ++i)
+        results.erase(active_allocations_[i]->data);
+    }
     active_allocations_.resize(allocation_mark);
     buffer_versions_ = std::move(saved_versions);
+  }
+
+  void VisitStmt_(const SeqStmtNode *op) final {
+    if (!InsidePtoSimdVF()) {
+      IRVisitorWithAnalyzer::VisitStmt_(op);
+      return;
+    }
+    // Bind aliases are lexical. A finalize can write an enclosing allocation
+    // whose consumers follow this sequence (e.g. after a serial loop).
+    auto saved_aliases = pto_simd_ctx_stack_.back().values.aliases;
+    IRVisitorWithAnalyzer::VisitStmt_(op);
+    pto_simd_ctx_stack_.back().values.aliases = std::move(saved_aliases);
   }
 
   void VisitStmt_(const AllocBufferNode *op) final {
@@ -629,6 +646,14 @@ public:
     // Copy the annotated layout map to local variable
     Map<Buffer, Layout> layout_map = annotated_layout_map_;
 
+    // A single-output PTO reducer owns one partial per SIMD lane. Each
+    // logical iteration contributes once, including when its input is a
+    // lane-private local. Finalization combines the entire lane domain.
+    for (const auto &[buffer, bounds] : pto_reducer_bounds_) {
+      layout_map.Set(buffer, PartialFragment::FullyReplicated(
+                                 buffer->shape, bounds->extent, bounds));
+    }
+
     Map<Buffer, Layout> strict_layout_map;
     int num_infer = infer_list_.size();
 
@@ -819,7 +844,7 @@ private:
         << lanes;
     Range lane_bounds = Range::FromMinExtent(make_zero(DataType::Int(32)),
                                              IntImm(DataType::Int(32), lanes));
-    pto_simd_ctx_stack_.push_back({lane_bounds});
+    pto_simd_ctx_stack_.push_back({lane_bounds, {}});
     return true;
   }
 
@@ -885,6 +910,16 @@ private:
     if (op->op.as<GlobalVarNode>())
       return;
 
+    // PTO finalization has an independent ordinary-local destination. Its
+    // virtual partial layout is supplied by the PTO update sites below.
+    if (InsidePtoSimdVF() && op->op.same_as(FinalizeReducerV2Op::Get())) {
+      auto finalize =
+          Downcast<FinalizeReducerV2Op>(ParseOperator(GetRef<Call>(op)));
+      pto_simd_ctx_stack_.back().values.results[finalize->dst->data] =
+          pto::ValueInfo::Vmi(1);
+      pto_reducer_bounds_.Set(finalize->reducer, CurrentPtoLaneBounds());
+      return;
+    }
     TileOperator p;
     try {
       p = ParseOperator(GetRef<Call>(op));
@@ -1063,7 +1098,8 @@ private:
         pto_loop_layouts_.Set(root, pto::InferPtoParallelLayout(
                                         root, CurrentPtoLaneBounds(),
                                         active_allocations_, buffer_versions_,
-                                        &analyzer_, pto_storage_));
+                                        &analyzer_, pto_storage_,
+                                        pto_simd_ctx_stack_.back().values));
         return;
       }
 
@@ -1247,6 +1283,16 @@ private:
     // This enables tracking fragment buffer accesses through Bind values.
     bind_var_to_expr_.Set(op->var, op->value);
     IRVisitorWithAnalyzer::VisitStmt_(op);
+    if (InsidePtoSimdVF()) {
+      auto &values = pto_simd_ctx_stack_.back().values;
+      if (const auto *load = op->value.as<BufferLoadNode>()) {
+        if (values.results.count(load->buffer->data))
+          values.aliases[op->var] = pto::ValueInfo::Vmi(1);
+      } else if (auto var = op->value.as<Var>();
+                 var && values.aliases.count(var.value())) {
+        values.aliases[op->var] = pto::ValueInfo::Vmi(1);
+      }
+    }
   }
 
   // Helper: recursively collect fragment buffers from an expression,
@@ -1500,6 +1546,7 @@ private:
   // AscendC SIMD path is untouched.
   struct PtoSimdVFContext {
     Range lane_bounds;
+    pto::ReducerLayoutValues values;
   };
   std::vector<PtoSimdVFContext> pto_simd_ctx_stack_;
   // Whether the whole function targets PTO (keys contain "pto").
@@ -1508,6 +1555,7 @@ private:
   // are solved directly from the nest and never enter infer_list_ or the
   // generic layout worklist.
   Map<For, Fragment> pto_loop_layouts_;
+  Map<Buffer, Range> pto_reducer_bounds_;
   // Per-infer-list flag: this op was collected inside a PTO SIMD_VF block.
   std::vector<bool> in_pto_simd_vf_vec_;
   // Lane bounds [0, L) captured when the op was collected (valid only when
@@ -1861,12 +1909,19 @@ private:
       if (!ContainsPtoSimdRoot(op->body)) {
         return ffi::GetRef<Stmt>(op);
       }
-      // Descend for the lane annotations; only the kLayoutMap writeback is
-      // skipped for the block itself.
+      // Publish the partial layout on the VF that owns the reducer so
+      // materialization can replace its allocation.
       bool saved_inside_pto_simd_vf = inside_pto_simd_vf_;
       inside_pto_simd_vf_ = true;
       SBlock block = Downcast<SBlock>(IRMutatorWithAnalyzer::VisitStmt_(op));
       inside_pto_simd_vf_ = saved_inside_pto_simd_vf;
+      for (const auto &buffer : block->alloc_buffers) {
+        if (IsReducerV2Buffer(buffer) && result_.layout_map.count(buffer)) {
+          block.CopyOnWrite()->annotations.Set(attr::kLayoutMap,
+                                               result_.layout_map);
+          break;
+        }
+      }
       if (block.same_as(GetRef<SBlock>(op))) {
         return ffi::GetRef<Stmt>(op);
       }

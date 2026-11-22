@@ -53,6 +53,13 @@ enum class ReducerV2OpType : int {
   kBitXor = 5,
 };
 
+/*! \brief Supported accumulator types for PTO SIMD reducers. */
+inline bool IsSupportedPtoReducerDType(DataType dtype) {
+  return dtype == DataType::Float(16) || dtype == DataType::Float(32) ||
+         (dtype.is_scalar() && (dtype.is_int() || dtype.is_uint()) &&
+          (dtype.bits() == 8 || dtype.bits() == 16 || dtype.bits() == 32));
+}
+
 /*! \brief Parse a reducer combine-op string
  *  ("sum"/"max"/"min"/"bitand"/"bitor"/"bitxor"). */
 ReducerV2OpType ParseReducerV2OpType(const ffi::String &op_str);

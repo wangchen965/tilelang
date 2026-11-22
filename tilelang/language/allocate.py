@@ -289,9 +289,12 @@ def alloc_reducer(shape: ShapeType, dtype: DType, op: ReducerOp = "sum", replica
         shape (tuple): Logical shape of the reduction result.
         dtype (str): Accumulator data type (e.g., 'float32', 'int32'). Sub-byte
             numeric dtypes (such as FP4/int4) are unsupported; use float16/float32
-            or an integer dtype of at least 8 bits. Boolean reductions are allowed.
-        op (str): Combine op: "sum", "max", "min", "bitand", "bitor" or
-            "bitxor" (the bitwise ops require an integer dtype).
+            or an integer dtype of at least 8 bits. Boolean reductions are allowed
+            on targets that support them. PTO SIMD single-output reducers accept
+            float16, float32, and signed or unsigned 8-, 16-, and 32-bit integers.
+            Integer sums on PTO wrap at the accumulator width.
+        op (str): PTO SIMD supports "sum", "min", and "max". The general API
+            also accepts "bitand", "bitor", and "bitxor" for integer dtypes.
         replication (str | None): Deprecated legacy (v1) knob. Passing "all"
             or "none" selects the legacy fragment-based reducer for backward
             compatibility; it will be removed together with the v1 lowering.

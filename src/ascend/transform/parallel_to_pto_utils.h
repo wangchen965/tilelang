@@ -13,6 +13,7 @@
 #ifndef TVM_TL_ASCEND_TRANSFORM_PARALLEL_TO_PTO_UTILS_H_
 #define TVM_TL_ASCEND_TRANSFORM_PARALLEL_TO_PTO_UTILS_H_
 
+#include "../op/pto_finalize_reducer.h"
 #include "support/check.h"
 #include <tvm/arith/analyzer.h>
 #include <tvm/arith/iter_affine_map.h>
@@ -25,6 +26,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <unordered_map>
 #include <variant>
 #include <vector>
 
@@ -75,6 +77,59 @@ void EnterPtoBranchCondition(WithGroup<arith::ConstraintContext> *scope,
 /*! Explicit legacy SIMD instructions already operate on vector blocks.
  * Their containing Parallel nest retains its pre-VMI treatment. */
 bool UsesExplicitSIMD(const Stmt &stmt);
+
+/*! Logical value representation. One-lane VMI values retain register
+ * provenance even though their TIR dtype has one lane. */
+enum class ValueKind { kUnknown, kScalar, kOneLaneVmi, kVectorVmi };
+
+struct ValueInfo {
+  ValueKind kind = ValueKind::kScalar;
+  int64_t logical_lanes = 1;
+
+  static ValueInfo Vmi(DataType dtype);
+  static ValueInfo Vmi(int64_t lanes);
+
+  bool IsVmi() const {
+    return kind == ValueKind::kOneLaneVmi || kind == ValueKind::kVectorVmi;
+  }
+};
+
+using ValueInfoMap =
+    std::unordered_map<Var, ValueInfo, ffi::ObjectPtrHash, ffi::ObjectPtrEqual>;
+
+/*! Classify a value emitted by Parallel conversion. Bound variables carry
+ * their producer's representation, including one-lane register results. */
+ValueInfo GetValueInfo(const PrimExpr &value, const ValueInfoMap &bindings);
+
+enum class WidthAdaptation { kKeep, kBroadcastScalar, kBroadcastOneLane };
+
+// Visible source-level reducer results and their bound values before
+// ReducerPlanAndMaterialize introduces the internal reducer buffers.
+struct ReducerLayoutValues {
+  ValueInfoMap results;
+  ValueInfoMap aliases;
+};
+
+/*! Adapt only scalar or one-lane values to a consumer's logical width.
+ * Arbitrary vector resizing requires an explicit future conversion rule. */
+WidthAdaptation PlanWidthAdaptation(const ValueInfo &value, int64_t lanes);
+
+struct PtoReducerStates {
+  int64_t lanes{0};
+  Map<Var, Buffer> accumulators;
+  Array<PtoFinalizeReducerOp> finalizes;
+  ValueInfoMap storage_values;
+};
+PtoReducerStates CollectReducerStates(const SBlock &vf,
+                                      const ParallelStorageQuery &storage);
+int64_t AnalyzePtoFinalize(const PtoFinalizeReducerOp &op,
+                           const PtoReducerStates &states);
+Optional<Buffer> AnalyzeReducerAccess(const PtoReducerStates &states,
+                                      const Buffer &buffer,
+                                      const Array<PrimExpr> &indices,
+                                      const ParallelStorageQuery &storage,
+                                      arith::Analyzer *analyzer,
+                                      const Map<Var, PrimExpr> &bind_env = {});
 
 /*!
  * \brief Classification of one buffer access against the lane mapping.
@@ -356,15 +411,12 @@ void SetPtoIndexStorage(PtoInverseMapping *mapping,
 /*! Value category of one value-Cast position.  The kind is supplied by the
  * caller (Verify from AnalyzeLaneUse, Vectorize from the converted input
  * shape); the planner never infers it from lanes. */
-enum class CastValueKind {
-  kScalar,
-  kVectorVmi,
-};
+using CastValueKind = ValueKind;
 
 /*! Per-Cast planning context.  `logical_lanes` is validation information
  * only; `value_kind` is the dispatch key. */
 struct CastContext {
-  CastValueKind value_kind = CastValueKind::kScalar;
+  ValueKind value_kind = ValueKind::kScalar;
   int64_t logical_lanes = 1;
 };
 
@@ -477,6 +529,8 @@ std::string LaneUseToString(LaneUse use);
  * (params / buffer data pointers / outer-scope definitions), and the
  * recursion guards of the classification walk. */
 struct LaneUseContext {
+  const ValueInfoMap *storage_values = nullptr;
+  const ValueInfoMap *value_infos = nullptr;
   const pto::ParallelStorageQuery *storage = nullptr;
   For unit;
   arith::Analyzer *analyzer = nullptr;
@@ -502,6 +556,8 @@ struct LaneUseContext {
  * vars use their recorded classification (on-demand analysis is guarded
  * by the visiting set and budget; cycles and exhaustion -> Unknown).
  * \p reason is filled on kUnknown. */
+ValueInfo AnalyzeComputeValue(const PrimExpr &expr, LaneUseContext *ctx);
+
 LaneUse AnalyzeLaneUse(const PrimExpr &expr, LaneUseContext *ctx,
                        std::string *reason);
 

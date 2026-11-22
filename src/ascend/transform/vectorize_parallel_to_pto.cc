@@ -283,6 +283,69 @@ private:
   }
 };
 
+// Follow a finalize destination backwards from its consumers to find writes
+// that must leave a runtime loop. The entering value survives zero trips.
+class ReducerLoopResults : public StmtExprMutator {
+public:
+  explicit ReducerLoopResults(Buffer slot) : slot_(std::move(slot)) {}
+  bool NeedsInitialValue() const { return has_carry_ && live_; }
+
+private:
+  PrimExpr VisitExpr_(const BufferLoadNode *op) final {
+    if (op->buffer->data.same_as(slot_->data))
+      live_ = true;
+    return StmtExprMutator::VisitExpr_(op);
+  }
+
+  Stmt VisitStmt_(const BufferStoreNode *op) final {
+    if (op->buffer->data.same_as(slot_->data)) {
+      live_ = false;
+      ++writes_;
+    }
+    return StmtExprMutator::VisitStmt_(op);
+  }
+
+  Stmt VisitStmt_(const SeqStmtNode *op) final {
+    Array<Stmt> seq = op->seq;
+    for (size_t i = seq.size(); i > 0; --i)
+      seq.Set(i - 1, VisitStmt(seq[i - 1]));
+    return SeqStmt::Flatten(seq);
+  }
+
+  Stmt VisitStmt_(const IfThenElseNode *op) final {
+    const bool after = live_;
+    Stmt then_case = VisitStmt(op->then_case);
+    const bool then_live = live_;
+    live_ = after;
+    Optional<Stmt> else_case;
+    if (op->else_case.defined())
+      else_case = VisitStmt(op->else_case.value());
+    live_ |= then_live;
+    return IfThenElse(VisitExpr(op->condition), then_case, else_case, op->span);
+  }
+
+  Stmt VisitStmt_(const ForNode *op) final {
+    const bool after = live_;
+    const size_t before = writes_;
+    For loop = Downcast<For>(StmtExprMutator::VisitStmt_(op));
+    live_ |= after;
+    if (after && writes_ != before) {
+      Array<Var> slots;
+      if (auto old = loop->annotations.Get(attr::kPtoReducerLoopResults))
+        slots = Downcast<Array<Var>>(old.value());
+      slots.push_back(slot_->data);
+      loop.CopyOnWrite()->annotations.Set(attr::kPtoReducerLoopResults, slots);
+      has_carry_ = true;
+    }
+    return loop;
+  }
+
+  Buffer slot_;
+  size_t writes_{0};
+  bool live_{false};
+  bool has_carry_{false};
+};
+
 class VectorizeParallelToPTOImpl : public StmtExprMutator {
 public:
   static PrimFunc Substitute(PrimFunc f, bool relaxed_minmax) {
@@ -326,10 +389,16 @@ private:
       return StmtExprMutator::VisitStmt(stmt);
     }
     auto saved_binds = branch_binds_;
+    auto saved_env = bind_env_;
+    auto saved_values = value_map_;
+    auto saved_infos = value_infos_;
     const size_t allocation_mark = active_allocations_.size();
     Stmt result = StmtExprMutator::VisitStmt(stmt);
     active_allocations_.resize(allocation_mark);
     branch_binds_ = std::move(saved_binds);
+    bind_env_ = std::move(saved_env);
+    value_map_ = std::move(saved_values);
+    value_infos_ = std::move(saved_infos);
     return result;
   }
 
@@ -338,7 +407,15 @@ private:
         pto::IsSafelyReevaluableValue(op->value)) {
       branch_binds_.Set(op->var, op->value);
     }
-    return StmtExprMutator::VisitStmt_(op);
+    if (reducers_.accumulators.empty())
+      return StmtExprMutator::VisitStmt_(op);
+    Array<Stmt> out;
+    auto value = ReadRegionValue(op->value, &out);
+    bind_env_.Set(op->var, op->value);
+    value_map_.Set(op->var, op->var);
+    value_infos_[op->var] = Info(value);
+    out.push_back(Bind(op->var, value));
+    return SeqStmt::Flatten(out);
   }
 
   Stmt VisitStmt_(const IfThenElseNode *op) final {
@@ -377,7 +454,8 @@ private:
     // skip/reject/convert decisions cannot drift apart.
     const Stmt &region = op->body;
     pto_analysis::PtoRegionScan scan = pto_analysis::ScanPtoRegion(region);
-    if (!scan.has_any_parallel && !scan.has_direct_reduce && !scan.has_fill) {
+    if (!scan.has_any_parallel && !scan.has_direct_reduce && !scan.has_fill &&
+        !op->annotations.count(attr::kPtoReducerStates)) {
       // Pure hand-written VMI region (possibly with control flow): skipped
       // by both passes; no lanes annotation needed.
       return StmtExprMutator::VisitStmt_(op);
@@ -387,80 +465,189 @@ private:
            "structure passed Verify: "
         << scan.issue;
 
-    // A VF with only direct tile operations has no Parallel layout. Verify
-    // checks that any Parallel units agree with the VF's lane count.
-    auto lanes_annotation = op->annotations.Get("tl.simdvf_lanes");
-    ICHECK(lanes_annotation.has_value());
-    int64_t lanes = Downcast<IntImm>(lanes_annotation.value())->value;
-    Stmt body = ConvertRegionBody(region, scan, lanes);
-    if (scan.has_direct_reduce || scan.has_fill) {
-      int64_t saved_lanes = current_vf_lanes_;
-      current_vf_lanes_ = lanes;
-      body = VisitStmt(body);
-      current_vf_lanes_ = saved_lanes;
-      pto_analysis::PtoRegionScan residual = pto_analysis::ScanPtoRegion(body);
-      ICHECK(!residual.has_direct_reduce && !residual.has_fill)
-          << "[VectorizeParallelToPTO] direct tileops "
-             "must be standalone Evaluate(Call) statements";
+    auto saved_reducers = reducers_;
+    auto saved_buffers = vf_buffers_;
+    auto saved_bind = bind_env_;
+    auto saved_values = value_map_;
+    auto saved_infos = value_infos_;
+    auto saved_masks = full_masks_;
+    auto saved_prelude = mask_prelude_;
+    int64_t saved_lanes = lanes_;
+    reducers_ = pto::CollectReducerStates(GetRef<SBlock>(op), storage_);
+    lanes_ = reducers_.lanes;
+    vf_buffers_.clear();
+    full_masks_.clear();
+    mask_prelude_.clear();
+    for (const auto &[data, info] : reducers_.storage_values) {
+      if (!info.IsVmi())
+        continue;
+      Buffer old = storage_.Allocation(data);
+      vf_buffers_.emplace(
+          old->data,
+          decl_buffer(old->shape, old->dtype.with_lanes(info.logical_lanes),
+                      old->name + "_v",
+                      info.logical_lanes == 1 ? "local.var" : "local"));
     }
-    return SBlock(op->iter_vars, op->reads, op->writes, op->name_hint,
-                  std::move(body), op->init, op->alloc_buffers,
-                  op->match_buffers, op->annotations);
+    int64_t saved_vf_lanes = current_vf_lanes_;
+    current_vf_lanes_ = lanes_;
+    Stmt body = VisitStmt(region);
+    current_vf_lanes_ = saved_vf_lanes;
+    std::unordered_set<const VarNode *> visited_results;
+    for (const auto &site : reducers_.finalizes) {
+      const Buffer &slot = vf_buffers_.at(site->result->buffer->data);
+      if (!visited_results.insert(slot->data.get()).second)
+        continue;
+      ReducerLoopResults carry(slot);
+      body = carry(body);
+      if (carry.NeedsInitialValue()) {
+        // vreg declares a type. The runtime loop needs an entering SSA value.
+        auto zero = ToVmiWidth(make_zero(slot->dtype), 1, &mask_prelude_);
+        mask_prelude_.push_back(BufferStore(slot, zero, {Integer(0)}));
+      }
+    }
+    const auto residual = pto_analysis::ScanPtoRegion(body);
+    ICHECK(!residual.has_direct_reduce && !residual.has_fill)
+        << "[VectorizeParallelToPTO] direct tileops "
+           "must be standalone Evaluate(Call) statements";
+    if (!vf_buffers_.empty()) {
+      ICHECK(!UsesVar(body,
+                      [&](const VarNode *var) {
+                        return vf_buffers_.count(GetRef<Var>(var));
+                      }))
+          << "[VectorizeParallelToPTO] lowered body still references a "
+             "replaced reducer allocation";
+    }
+    auto wrap = [&](Stmt inner) {
+      inner = SeqStmt::Flatten(mask_prelude_, inner);
+      for (const auto &[old, replacement] : vf_buffers_) {
+        inner = AttrStmt(
+            replacement->data, attr::kVmiAllocKind,
+            StringImm(replacement->dtype.lanes() == 1 ? "data" : "data_array"),
+            inner);
+      }
+      return inner;
+    };
+    if (const auto *scope = body.as<AttrStmtNode>();
+        scope && scope->attr_key == "tl.simdvf_scope")
+      body = AttrStmt(scope->node, scope->attr_key, scope->value,
+                      wrap(scope->body));
+    else
+      body = wrap(body);
+    Array<Buffer> allocations;
+    for (const auto &old : op->alloc_buffers) {
+      auto it = vf_buffers_.find(old->data);
+      allocations.push_back(it == vf_buffers_.end() ? old : it->second);
+    }
+    auto annotations = op->annotations;
+    annotations.erase(attr::kPtoReducerStates);
+    Stmt result =
+        SBlock(op->iter_vars, op->reads, op->writes, op->name_hint, body,
+               op->init, allocations, op->match_buffers, annotations);
+    reducers_ = std::move(saved_reducers);
+    vf_buffers_ = std::move(saved_buffers);
+    bind_env_ = std::move(saved_bind);
+    value_map_ = std::move(saved_values);
+    value_infos_ = std::move(saved_infos);
+    full_masks_ = std::move(saved_masks);
+    mask_prelude_ = std::move(saved_prelude);
+    lanes_ = saved_lanes;
+    return result;
   }
-  // Convert one SIMD_VF region body: mask plan and units.
-  Stmt ConvertRegionBody(const Stmt &region,
-                         const pto_analysis::PtoRegionScan &scan, int64_t lanes) {
-    // One inverse per unit: the same mapping feeds the lanes read, the
-    // shared-mask decision and the unit conversion below, so a region
-    // with n units inverts n times instead of 2n+1. The inversion is
-    // the expensive part (layout reshape + analyzer proofs); the
-    // mappings are small value structs.
-    std::vector<pto_analysis::PtoInverseMapping> mappings;
-    mappings.reserve(scan.units.size());
-    for (const For &unit : scan.units) {
-      mappings.push_back(pto_analysis::InvertPtoLaneLayout(unit));
-      pto::SetPtoIndexStorage(&mappings.back(), storage_.PrivateAllocations(unit));
-    }
-    // A full mask binding per VF, shared by the divisible units. A
-    // region whose units all have non-divisible extents never uses it
-    // (every unit builds its own per-chunk dynamic mask), so the
-    // binding is only emitted when at least one divisible unit needs
-    // it.
-    bool any_divisible = false;
-    for (const pto_analysis::PtoInverseMapping &mapping : mappings) {
-      if (mapping.tail_lanes == 0) {
-        any_divisible = true;
-        break;
-      }
-    }
-    Stmt new_region = region;
-    if (any_divisible) {
-      shared_mask_ = Var("mask", DataType::Bool(static_cast<int>(lanes)));
-      PrimExpr mask_value =
-          Call(DataType::Bool(static_cast<int>(lanes)), VmiOp("create_mask"),
-               {IntImm(DataType::Int(32), static_cast<int>(lanes))},
-               {{"size", IntImm(DataType::Int(32), static_cast<int>(lanes))}});
-      // Define the shared mask inside the simdvf scope attr when the
-      // region is wrapped by one: VPTO treats vecscope-region data as
-      // region-local and rejects pset values crossing the boundary.
-      const auto *scope_attr = new_region.as<AttrStmtNode>();
-      if (scope_attr != nullptr && scope_attr->attr_key == "tl.simdvf_scope") {
-        new_region = AttrStmt(
-            scope_attr->node, scope_attr->attr_key, scope_attr->value,
-            SeqStmt::Flatten(Bind(shared_mask_, mask_value), scope_attr->body));
-      } else {
-        new_region =
-            SeqStmt::Flatten(Bind(shared_mask_, mask_value), new_region);
-      }
-    }
 
-    // Convert each sequential unit in order; unit state (bind
-    // maps, counters) is reset per unit; the shared full mask, when
-    // emitted, is visible to every unit.
-    for (size_t i = 0; i < scan.units.size(); ++i) {
-      new_region = ReplaceStmt(new_region, scan.units[i], mappings[i]);
+  Var GetFullMask(int64_t lanes) {
+    auto it = full_masks_.find(lanes);
+    if (it != full_masks_.end())
+      return it->second;
+    Var mask(lanes == 1 ? "full_mask_1" : "mask", DataType::Bool(lanes));
+    mask_prelude_.push_back(
+        Bind(mask, Call(mask.dtype(), VmiOp("create_mask"), {Integer(lanes)},
+                        {{"size", Integer(lanes)}})));
+    full_masks_.emplace(lanes, mask);
+    return mask;
+  }
+
+  pto::ValueInfo Info(const PrimExpr &value) const {
+    return pto::GetValueInfo(value, value_infos_);
+  }
+
+  PrimExpr ToVmiWidth(const PrimExpr &source, int64_t width, Array<Stmt> *pre) {
+    auto adaptation = pto::PlanWidthAdaptation(Info(source), width);
+    if (adaptation == pto::WidthAdaptation::kKeep)
+      return source;
+    pto::CheckBroadcastDType(source.dtype().element_of(), "PTO value broadcast");
+    Map<String, ObjectRef> attrs{{"size", Integer(width)}};
+    if (adaptation == pto::WidthAdaptation::kBroadcastOneLane)
+      attrs.Set("group", Integer(1));
+    return EmitBind(
+        "broadcast",
+        Call(source.dtype().with_lanes(width), VmiOp("vbrc"), {source}, attrs),
+        pre);
+  }
+
+  PrimExpr ReadRegionValue(const PrimExpr &source, Array<Stmt> *pre) {
+    if (const auto *load = source.as<BufferLoadNode>()) {
+      auto it = vf_buffers_.find(load->buffer->data);
+      if (it != vf_buffers_.end()) {
+        Var value = EmitBind("result_snapshot",
+                             BufferLoad(it->second, load->indices), pre);
+        value_infos_[value] = pto::ValueInfo::Vmi(it->second->dtype);
+        return value;
+      }
+      return EmitBind("scalar_snapshot", source, pre);
     }
-    return new_region;
+    if (const auto *var = source.as<VarNode>()) {
+      if (auto mapped = value_map_.Get(GetRef<Var>(var)))
+        return mapped.value();
+    }
+    return source;
+  }
+
+  Stmt ConvertPtoFinalize(const PtoFinalizeReducerOp &op) {
+    pto::AnalyzePtoFinalize(op, reducers_);
+    Array<Stmt> out;
+    Buffer acc = vf_buffers_.at(op->accumulator->buffer->data);
+    PrimExpr value =
+        EmitBind("partial_snapshot", BufferLoad(acc, {Integer(0)}), &out);
+    const DataType elem = acc->dtype.element_of();
+    // The VMI collectives take 16- or 32-bit integer operands. Extend byte
+    // partials with their original signedness and return the low byte below.
+    if (elem.bits() == 8) {
+      DataType wide = elem.with_bits(16);
+      value = EmitBind("wide_partials",
+                       Call(wide.with_lanes(lanes_), VmiOp("vcvt"), {value},
+                            {{"to_dtype", StringImm(TvmDtypeName(wide))}}),
+                       &out);
+    }
+    const char *names[] = {"vcadd", "vcmax", "vcmin"};
+    Map<String, ObjectRef> attrs{{"group", Integer(1)}};
+    if (op->op == ReducerV2OpType::kSum && elem.is_float())
+      attrs.Set("reassoc", Bool(true));
+    PrimExpr result = EmitBind("reduced_one",
+                               Call(value.dtype().element_of(),
+                                    VmiOp(names[static_cast<int>(op->op)]),
+                                    {value, GetFullMask(lanes_)}, attrs),
+                               &out);
+    if (elem.bits() == 8) {
+      result = EmitBind("narrow_result",
+                        Call(elem, VmiOp("vcvt"), {result},
+                             {{"to_dtype", StringImm(TvmDtypeName(elem))},
+                              {"saturate", StringImm("NOSAT")}}),
+                        &out);
+    }
+    if (op->seed.defined()) {
+      auto seed = ReadRegionValue(
+          BufferLoad(op->seed.value()->buffer, {Integer(0)}), &out);
+      seed = ToVmiWidth(seed, 1, &out);
+      const char *combine[] = {"vadd", "vmax", "vmin"};
+      result = EmitBind("seed_combine",
+                        Call(result.dtype(),
+                             VmiOp(combine[static_cast<int>(op->op)]),
+                             {result, seed, GetFullMask(1)}),
+                        &out);
+    }
+    out.push_back(BufferStore(vf_buffers_.at(op->result->buffer->data), result,
+                              {Integer(0)}));
+    return SeqStmt::Flatten(out);
   }
 
   Stmt LowerDirectReduce(const Call &call, int64_t lanes) {
@@ -829,16 +1016,15 @@ private:
     return SeqStmt::Flatten(statements);
   }
 
-  Stmt VisitStmt_(const ForNode *op) final {
-    pto_analysis::ScopedPtoLoopBounds loop_bounds(analyzer_, GetRef<For>(op));
-    return StmtExprMutator::VisitStmt_(op);
-  }
-
   Stmt VisitStmt_(const EvaluateNode *op) final {
     if (current_vf_lanes_ != 0) {
       if (const auto *call = op->value.as<CallNode>()) {
         if (pto_analysis::IsPtoDirectReduce(GetRef<Call>(call))) {
           return LowerDirectReduce(GetRef<Call>(call), current_vf_lanes_);
+        }
+        if (call->op.same_as(PtoFinalizeReducerOp::Get())) {
+          return ConvertPtoFinalize(
+              Downcast<PtoFinalizeReducerOp>(ParseOperator(GetRef<Call>(call))));
         }
         if (pto_analysis::IsPtoFill(GetRef<Call>(call))) {
           return LowerFill(GetRef<Call>(call), current_vf_lanes_);
@@ -848,95 +1034,56 @@ private:
     return StmtExprMutator::VisitStmt_(op);
   }
 
-  // Replace one statement (the unit's For) with its conversion, recursing
-  // through the same wrapper kinds DiscoverUnits understands.
-  Stmt ReplaceStmt(const Stmt &body, const For &target,
-                   const pto_analysis::PtoInverseMapping &mapping) {
-    // Conversion needs the owner environment at the unit's source position,
-    // including allocations inside VF-local blocks and flat definitions.
-    struct AllocationScope {
-      std::vector<Buffer> *allocations;
-      size_t mark;
-      bool restore;
-      ~AllocationScope() {
-        if (restore) {
-          allocations->resize(mark);
-        }
+  Stmt VisitStmt_(const BufferStoreNode *store) final {
+    Array<Stmt> out;
+    if (reducers_.accumulators.empty())
+      return StmtExprMutator::VisitStmt_(store);
+    PrimExpr value = ReadRegionValue(store->value, &out);
+    auto data = store->buffer->data;
+    bool seed = false;
+    for (const auto &site : reducers_.finalizes)
+      seed |= site->seed.defined() &&
+              site->seed.value()->buffer->data.same_as(data);
+    if (seed && Info(value).IsVmi() &&
+        !vf_buffers_.count(data))
+      vf_buffers_.emplace(
+          data, decl_buffer(store->buffer->shape, store->buffer->dtype,
+                            store->buffer->name + "_v", "local.var"));
+    auto target = vf_buffers_.find(data);
+    if (target != vf_buffers_.end()) {
+      value = ToVmiWidth(value, target->second->dtype.lanes(), &out);
+      out.push_back(BufferStore(target->second, value, store->indices));
+    } else if (Info(value).IsVmi()) {
+      PrimExpr ptr = Call(DataType::Handle(), tl::access_ptr(),
+                          {BufferLoad(store->buffer, store->indices),
+                           Integer(1), Integer(2)});
+      out.push_back(Evaluate(
+          Call(DataType::Void(), VmiOp("vstore"), {value, ptr, Integer(0)})));
+    } else
+      out.push_back(BufferStore(store->buffer, value, store->indices,
+                                store->predicate));
+    return SeqStmt::Flatten(out);
+  }
+
+  Stmt VisitStmt_(const ForNode *op) final {
+    if (current_vf_lanes_ != 0 && op->kind == ForKind::kParallel &&
+        !pto::UsesExplicitSIMD(op->body)) {
+      For unit = GetRef<For>(op);
+      auto mapping = pto::InvertPtoLaneLayout(unit);
+      pto::SetPtoIndexStorage(&mapping, storage_.PrivateAllocations(unit));
+      Stmt body = ConvertUnit(unit, mapping);
+      Array<Stmt> declarations;
+      for (const auto &old : storage_.PrivateAllocations(unit)) {
+        declarations.push_back(AllocBuffer(
+            promoted_.at(old->data),
+            {{attr::kVmiAllocKind,
+              String(old.scope() == "local.var" ? "data" : "data_array")}}));
       }
-    } allocation_scope{&active_allocations_, active_allocations_.size(),
-                       body.as<AllocBufferNode>() == nullptr};
-    if (const auto *alloc = body.as<AllocBufferNode>()) {
-      active_allocations_.push_back(alloc->buffer);
-      return body;
+      declarations.push_back(body);
+      return SeqStmt::Flatten(declarations);
     }
-    if (const auto *for_node = body.as<ForNode>()) {
-      if (for_node == target.get()) {
-        Stmt converted = ConvertUnit(target, mapping);
-        Array<Stmt> declarations;
-        for (const Buffer &old : storage_.PrivateAllocations(target)) {
-          declarations.push_back(AllocBuffer(
-              promoted_.at(old->data),
-              {{attr::kVmiAllocKind,
-                String(old.scope() == "local.var" ? "data" : "data_array")}}));
-        }
-        declarations.push_back(converted);
-        return SeqStmt::Flatten(declarations);
-      }
-      pto_analysis::ScopedPtoLoopBounds bounds(analyzer_, GetRef<For>(for_node));
-      Stmt nb = ReplaceStmt(for_node->body, target, mapping);
-      if (nb.same_as(for_node->body)) {
-        return body;
-      }
-      For nf = GetRef<For>(for_node);
-      nf.CopyOnWrite()->body = nb;
-      return nf;
-    }
-    if (const auto *seq = body.as<SeqStmtNode>()) {
-      Array<Stmt> new_seq;
-      bool changed = false;
-      for (const auto &s : seq->seq) {
-        Stmt ns = ReplaceStmt(s, target, mapping);
-        changed |= !ns.same_as(s);
-        new_seq.push_back(ns);
-      }
-      return changed ? SeqStmt::Flatten(new_seq) : body;
-    }
-    if (const auto *attr = body.as<AttrStmtNode>()) {
-      WithGroup<arith::ConstraintContext> assumptions;
-      pto::EnterPtoAssumption(&assumptions, analyzer_, attr);
-      BufferVersionMap saved = buffer_versions_;
-      if (attr->attr_key == tl::attr::kBufferVersion) {
-        for (const auto &[data, count] : attr->node.cast<BufferVersionMap>())
-          buffer_versions_.Set(data, count);
-      }
-      Stmt nb = ReplaceStmt(attr->body, target, mapping);
-      buffer_versions_ = std::move(saved);
-      if (nb.same_as(attr->body)) {
-        return body;
-      }
-      return AttrStmt(attr->node, attr->attr_key, attr->value, nb);
-    }
-    if (const auto *block = body.as<SBlockNode>()) {
-      for (const Buffer &buffer : block->alloc_buffers) {
-        active_allocations_.push_back(buffer);
-      }
-      Stmt nb = ReplaceStmt(block->body, target, mapping);
-      if (nb.same_as(block->body)) {
-        return body;
-      }
-      return SBlock(block->iter_vars, block->reads, block->writes,
-                    block->name_hint, nb, block->init, block->alloc_buffers,
-                    block->match_buffers, block->annotations);
-    }
-    if (const auto *realize = body.as<SBlockRealizeNode>()) {
-      SBlock block =
-          Downcast<SBlock>(ReplaceStmt(realize->block, target, mapping));
-      if (block.same_as(realize->block)) {
-        return body;
-      }
-      return SBlockRealize(realize->iter_values, realize->predicate, block);
-    }
-    return body;
+    pto_analysis::ScopedPtoLoopBounds loop_bounds(analyzer_, GetRef<For>(op));
+    return StmtExprMutator::VisitStmt_(op);
   }
 
   // ------------------------------------------------------------------
@@ -959,8 +1106,6 @@ private:
       w->elem_offset = old->elem_offset;
       promoted_.emplace(old->data, b);
     }
-    bind_env_.clear();
-    value_map_.clear();
     floor_groups_.clear();
     available_floor_groups_.clear();
     tmp_counter_ = 0;
@@ -1044,8 +1189,8 @@ private:
                             "remaining", "local.var");
       mask_var_ = Var("mask", DataType::Bool(static_cast<int>(lanes_)));
     } else {
-      ICHECK(shared_mask_.defined());
-      mask_var_ = shared_mask_;
+
+      mask_var_ = GetFullMask(lanes_);
     }
     active_mask_ = mask_var_;
 
@@ -1153,16 +1298,18 @@ private:
   }
 
   bool IsLaneUniformAddressExpr(const PrimExpr &expr) {
-    // Private storage requires value lowering even for a fixed index.
+    // Fixed indices can still refer to private lanes or reducer VMI storage.
+    // One-lane VMI snapshots also need value lowering through aliases.
     PrimExpr simplified = analyzer_->Simplify(expr);
     bool needs_vmi = false;
     PostOrderVisit(simplified, [&](const ObjectRef &node) {
       if (const auto *load = node.as<BufferLoadNode>()) {
-        needs_vmi |= storage_.IsPrivate(load->buffer->data);
+        needs_vmi |= storage_.IsPrivate(load->buffer->data) ||
+                     vf_buffers_.count(load->buffer->data);
       }
       if (const auto *var = node.as<VarNode>()) {
         if (auto mapped = value_map_.Get(GetRef<Var>(var)))
-          needs_vmi |= mapped.value().dtype().lanes() != 1;
+          needs_vmi |= Info(mapped.value()).IsVmi();
       }
     });
     if (needs_vmi)
@@ -1518,6 +1665,7 @@ private:
       Var new_var(bind->var->name_hint, value.dtype());
       bind_env_.Set(bind->var, bind->value); // analysis environment
       value_map_.Set(bind->var, new_var);    // value environment
+      value_infos_[new_var] = Info(value);
       out->push_back(Bind(new_var, value));
       return;
     }
@@ -1527,16 +1675,18 @@ private:
       Array<Stmt> pre;
       PrimExpr value = ConvertExpr(store->value, &pre);
       auto kind = storage_.Classify(store->buffer, current_unit_);
-      if (kind == pto::StorageClass::kPrivate) {
+      bool accumulator = reducers_.accumulators.count(store->buffer->data);
+      if (kind == pto::StorageClass::kPrivate || accumulator) {
         auto slot = storage_.ResolveSlot(store->buffer, store->indices,
                                          analyzer_, bind_env_);
-        Buffer target = promoted_.at(store->buffer->data);
-        if (value.dtype().lanes() == 1)
-          value = BroadcastToLanes("vbrc_val", value, &pre);
+        Buffer target = accumulator ? vf_buffers_.at(store->buffer->data)
+                                    : promoted_.at(store->buffer->data);
+        value = ToVmiWidth(value, lanes_, &pre);
         ICHECK(value.dtype() == target->dtype)
             << "PTO private Store dtype/lanes mismatch";
         Array<PrimExpr> indices{IntImm(DataType::Int(32), slot.slot)};
-        if (!active_mask_.same_as(mask_var_)) {
+        if (!active_mask_.same_as(mask_var_) ||
+            (accumulator && unit_mapping_.tail_lanes != 0)) {
           // Register writes replace every lane. Preserve the previous value
           // on lanes outside a conditional arm, including its sibling arm.
           PrimExpr previous =
@@ -1554,7 +1704,6 @@ private:
       auto access = pto_analysis::AnalyzeBufferAccess(
           store->buffer, store->indices, /*is_write=*/true, loop_var_,
           unit_mapping_, bind_env_);
-      value = Broadcast(value, &pre);
       PrimExpr call;
       const bool continuous =
           access.pattern == pto::AccessPattern::kContinuous &&
@@ -1566,13 +1715,24 @@ private:
                          is_zero(access.original_offset))) {
         Array<PrimExpr> starts = access.start_indices.Map(
             [&](const PrimExpr &index) { return BindChunkToQ(index); });
+        // A single iteration can store an existing one-lane VMI value
+        // directly, just like a region-level reducer result writeback.
+        const bool point_store =
+            unit_mapping_.logical_extent == 1 &&
+            active_mask_.same_as(mask_var_) &&
+            Info(value).kind == pto::ValueKind::kOneLaneVmi;
+        const int64_t extent = point_store ? 1 : lanes_;
         PrimExpr ptr = Call(DataType::Handle(), tl::access_ptr(),
                             {ScalarBufferLoad(store->buffer, starts),
-                             unit_mapping_.ActiveLanes(chunk_index_),
-                             IntImm(DataType::Int(32), 2)});
-        call = Call(DataType::Void(), VmiOp("vstore"),
-                    {value, ptr, IntImm(DataType::Int(32), 0), active_mask_});
+                             point_store ? PrimExpr(Integer(1))
+                                         : unit_mapping_.ActiveLanes(chunk_index_),
+                             Integer(2)});
+        Array<PrimExpr> args = {ToVmiWidth(value, extent, &pre), ptr, Integer(0)};
+        if (!point_store)
+          args.push_back(active_mask_);
+        call = Call(DataType::Void(), VmiOp("vstore"), args);
       } else {
+        value = ToVmiWidth(value, lanes_, &pre);
         IndexedOperands operands = LowerIndexed(access, &pre);
         call = Call(DataType::Void(), VmiOp("vscatter"),
                     {value, operands.pointer, operands.base, operands.offsets,
@@ -1778,6 +1938,8 @@ private:
 
   PrimExpr ConvertExpr(const PrimExpr &expr, Array<Stmt> *pre) {
     if (const auto *load = expr.as<BufferLoadNode>()) {
+      if (vf_buffers_.count(load->buffer->data))
+        return ReadRegionValue(expr, pre);
       auto kind = storage_.Classify(load->buffer, current_unit_);
       if (kind == pto::StorageClass::kPrivate ||
           kind == pto::StorageClass::kExternal) {
@@ -1962,9 +2124,10 @@ private:
              "Verify: "
           << expr;
       PrimExpr a = ConvertExpr(call->args[0], pre);
-      if (a.dtype().lanes() == 1) {
+      auto info = Info(a);
+      if (info.kind == pto::ValueKind::kScalar)
         return Call(expr.dtype(), call->op, {a});
-      }
+      int64_t width = info.logical_lanes;
       const char *unary =
           pto_analysis::VectorUnaryVmiOpName(call_op.value()->name);
       ICHECK(unary != nullptr)
@@ -1972,8 +2135,9 @@ private:
              "without a VMI mapping: "
           << call_op.value()->name;
       return EmitBind(unary,
-                      Call(VectorDType(expr.dtype().element_of(), lanes_),
-                           VmiOp(unary), {a, active_mask_}),
+                      Call(VectorDType(expr.dtype().element_of(), width),
+                           VmiOp(unary),
+                           {a, width == 1 ? GetFullMask(1) : active_mask_}),
                       pre);
     }
     if (const auto *cast = expr.as<CastNode>()) {
@@ -1981,16 +2145,17 @@ private:
       // that converted input (the original Cast carries the element types).
       PrimExpr value = ConvertExpr(cast->value, pre);
       pto_analysis::CastContext context;
-      if (value.dtype().lanes() == 1) {
+      int64_t cast_lanes = Info(value).logical_lanes;
+      if (Info(value).kind == pto::ValueKind::kScalar) {
         context.value_kind = pto_analysis::CastValueKind::kScalar;
         context.logical_lanes = 1;
       } else {
-        ICHECK_EQ(value.dtype().lanes(), lanes_)
+        ICHECK(value.dtype().lanes() == 1 || value.dtype().lanes() == lanes_)
             << "[VectorizeParallelToPTO] internal error: Cast input has "
                "unexpected lanes "
             << value.dtype().lanes() << " (current VL " << lanes_ << ")";
-        context.value_kind = pto_analysis::CastValueKind::kVectorVmi;
-        context.logical_lanes = lanes_;
+        context.value_kind = Info(value).kind;
+        context.logical_lanes = cast_lanes;
       }
       ICHECK_EQ(value.dtype().element_of(), cast->value.dtype())
           << "[VectorizeParallelToPTO] internal error: converted Cast input "
@@ -2037,8 +2202,8 @@ private:
         attrs.Set("to_dtype", StringImm(TvmDtypeName(step.to)));
         PrimExpr call;
         if (step.op == pto_analysis::VectorCastOp::kIntegerReinterpret) {
-          call = Call(VectorDType(step.to, lanes_), VmiOp("vinterpret_cast"),
-                      {current}, attrs);
+          call = Call(VectorDType(step.to, cast_lanes),
+                      VmiOp("vinterpret_cast"), {current}, attrs);
         } else {
           if (!step.saturate.empty()) {
             attrs.Set("saturate", StringImm(step.saturate));
@@ -2046,17 +2211,17 @@ private:
           if (!step.rounding.empty()) {
             attrs.Set("rounding", StringImm(step.rounding));
           }
-          call = Call(VectorDType(step.to, lanes_), VmiOp("vcvt"), {current},
-                      attrs);
+          call = Call(VectorDType(step.to, cast_lanes), VmiOp("vcvt"),
+                      {current}, attrs);
         }
         current = EmitBind("cast", call, pre);
       }
       // Zero steps is the proven identity; a final type check keeps every
       // multi-step chain honest (source convert once, dtype/VL continuous).
-      ICHECK_EQ(current.dtype(), VectorDType(cast->dtype, lanes_))
+      ICHECK_EQ(current.dtype(), VectorDType(cast->dtype, cast_lanes))
           << "[VectorizeParallelToPTO] internal error: Cast plan ended at "
           << current.dtype() << ", expected "
-          << VectorDType(cast->dtype, lanes_);
+          << VectorDType(cast->dtype, cast_lanes);
       return current;
     }
     if (const auto *andn = expr.as<AndNode>()) {
@@ -2242,8 +2407,12 @@ private:
   // scalar relation, and only a lane-varying operand becomes vcmp/vcmps. The
   // vector form is seeded with the current active mask, so a compare inside a
   // branch only activates the lanes that branch executes.
-  PrimExpr EmitCompareValues(const PrimExpr &a, const PrimExpr &b,
+  PrimExpr EmitCompareValues(PrimExpr a, PrimExpr b,
                              const char *cmp, Array<Stmt> *pre) {
+    if (Info(a).IsVmi() && a.dtype().lanes() == 1)
+      a = ToVmiWidth(a, lanes_, pre);
+    if (Info(b).IsVmi() && b.dtype().lanes() == 1)
+      b = ToVmiWidth(b, lanes_, pre);
     const pto::RelationalKind *kind = pto::RelationalByName(cmp);
     ICHECK(kind != nullptr)
         << "[VectorizeParallelToPTO] internal error: unknown cmp " << cmp;
@@ -2289,20 +2458,16 @@ private:
     PrimExpr cond = condition;
     PrimExpr tval = true_value;
     PrimExpr fval = false_value;
-    if (IsScalarBool(cond) && tval.dtype().lanes() == 1 &&
-        fval.dtype().lanes() == 1) {
+    if (IsScalarBool(cond) && Info(tval).kind == pto::ValueKind::kScalar &&
+        Info(fval).kind == pto::ValueKind::kScalar) {
       // A vector consumer broadcasts this at the combination point.
       return Select(cond, tval, fval);
     }
     if (IsScalarBool(cond)) {
       cond = ScalarBoolToMask(cond, pre);
     }
-    if (tval.dtype().lanes() == 1) {
-      tval = BroadcastToLanes("brc", tval, pre);
-    }
-    if (fval.dtype().lanes() == 1) {
-      fval = BroadcastToLanes("brc", fval, pre);
-    }
+    tval = ToVmiWidth(tval, lanes_, pre);
+    fval = ToVmiWidth(fval, lanes_, pre);
     ICHECK(cond.dtype().lanes() > 1)
         << "[VectorizeParallelToPTO] internal error: Select condition has "
            "neither a scalar bool nor a lane mask: "
@@ -2331,21 +2496,29 @@ private:
     if (!IsReusableOperand(b)) {
       b = EmitBind("minmax_b", b, pre);
     }
-    const bool a_vec = a.dtype().lanes() > 1;
-    const bool b_vec = b.dtype().lanes() > 1;
+    const auto lhs_info = Info(a);
+    const auto rhs_info = Info(b);
+    const bool a_vec = lhs_info.IsVmi();
+    const bool b_vec = rhs_info.IsVmi();
     const bool is_min = std::string_view(cmp) == "lt";
     if (a.dtype().is_int() || a.dtype().is_uint() || relaxed_minmax_) {
       if (!a_vec && !b_vec) {
         return is_min ? PrimExpr(Min(a, b)) : PrimExpr(Max(a, b));
       }
-      if (!a_vec) {
+      if (!a_vec)
         std::swap(a, b);
-      }
-      const bool scalar_rhs = b.dtype().lanes() == 1;
+      const int64_t width =
+          std::max(lhs_info.logical_lanes, rhs_info.logical_lanes);
+      a = ToVmiWidth(a, width, pre);
+      const bool scalar_rhs = Info(b).kind == pto::ValueKind::kScalar;
+      if (!scalar_rhs)
+        b = ToVmiWidth(b, width, pre);
       const std::string op = is_min ? (scalar_rhs ? "vmins" : "vmin")
                                     : (scalar_rhs ? "vmaxs" : "vmax");
-      return EmitBind(op, Call(a.dtype(), VmiOp(op), {a, b, active_mask_}),
-                      pre);
+      return EmitBind(
+          op, Call(a.dtype(), VmiOp(op),
+                   {a, b, width == 1 ? GetFullMask(1) : active_mask_}),
+          pre);
     }
     PrimExpr choice = EmitCompareValues(a, b, cmp, pre);
     return EmitSelectValues(choice, a, b, pre);
@@ -2360,7 +2533,8 @@ private:
                         Array<Stmt> *pre) {
     using pto_analysis::PtoBitOp;
     PrimExpr value = ConvertExpr(call->args[0], pre);
-    const bool vector = value.dtype().lanes() > 1;
+    const auto info = Info(value);
+    const bool vector = info.IsVmi();
     const DataType dtype = call->dtype;
     if (op == PtoBitOp::kReinterpret) {
       if (dtype == call->args[0].dtype()) {
@@ -2370,7 +2544,8 @@ private:
         return Call(dtype, call->op, {value}, call->span);
       }
       return EmitBind("reinterpret",
-                      Call(VectorDType(dtype, lanes_), VmiOp("vinterpret_cast"),
+                      Call(VectorDType(dtype, info.logical_lanes),
+                           VmiOp("vinterpret_cast"),
                            {value},
                            {{"to_dtype", StringImm(TvmDtypeName(dtype))}}),
                       pre);
@@ -2379,13 +2554,13 @@ private:
       if (!vector) {
         return Call(dtype, call->op, {value}, call->span);
       }
+      Var mask = info.logical_lanes == 1 ? GetFullMask(1) : active_mask_;
       return EmitBind(
           "vnot",
-          Call(VectorDType(dtype, lanes_), VmiOp("vnot"), {value, active_mask_}),
-          pre);
+          Call(value.dtype(), VmiOp("vnot"), {value, mask}), pre);
     }
     PrimExpr rhs = ConvertExpr(call->args[1], pre);
-    const bool rhs_vector = rhs.dtype().lanes() > 1;
+    const bool rhs_vector = Info(rhs).IsVmi();
     if (!vector && !rhs_vector) {
       return Call(dtype, call->op, {value, rhs}, call->span);
     }
@@ -2400,17 +2575,18 @@ private:
                         op == PtoBitOp::kShiftLeft ? "vshl" : "vshr", pre);
     }
     const char *name = op == PtoBitOp::kShiftLeft ? "vshls" : "vshrs";
-    return EmitBind(name,
-                    Call(VectorDType(dtype, lanes_), VmiOp(name),
-                         {value, cast(DataType::Int(16), rhs), active_mask_}),
-                    pre);
+    Var mask = info.logical_lanes == 1 ? GetFullMask(1) : active_mask_;
+    return EmitBind(
+        name, Call(value.dtype(), VmiOp(name),
+                   {value, cast(DataType::Int(16), rhs), mask}), pre);
   }
 
   PrimExpr ConvertFloor(const PrimExpr &lhs, const PrimExpr &rhs, bool is_mod,
                         Array<Stmt> *pre) {
     PrimExpr a = ConvertExpr(lhs, pre);
     PrimExpr b = ConvertExpr(rhs, pre);
-    if (a.dtype().is_scalar() && b.dtype().is_scalar()) {
+    const auto lhs_info = Info(a);
+    if (!lhs_info.IsVmi() && !Info(b).IsVmi()) {
       if (!is_mod) {
         return floordiv(a, b);
       }
@@ -2427,10 +2603,10 @@ private:
             a, make_const(a.dtype().element_of(), (int64_t{1} << shift) - 1),
             "vand", pre);
       }
-      return EmitBind("floordiv",
-                      Call(a.dtype(), VmiOp("vshrs"),
-                           {a, IntImm(DataType::Int(16), shift), active_mask_}),
-                      pre);
+      Var mask = lhs_info.logical_lanes == 1 ? GetFullMask(1) : active_mask_;
+      return EmitBind(
+          "floordiv", Call(a.dtype(), VmiOp("vshrs"),
+                           {a, IntImm(DataType::Int(16), shift), mask}), pre);
     }
     Var result = Downcast<Var>(
         EmitBinary(a, b, is_mod ? "vfloormod" : "vfloordiv", pre));
@@ -2442,8 +2618,10 @@ private:
                          const std::string &vmi_name, Array<Stmt> *pre) {
     PrimExpr a = ConvertExpr(lhs, pre);
     PrimExpr b = ConvertExpr(rhs, pre);
-    bool a_vec = a.dtype().lanes() > 1;
-    bool b_vec = b.dtype().lanes() > 1;
+    auto lhs_info = Info(a);
+    auto rhs_info = Info(b);
+    bool a_vec = lhs_info.IsVmi();
+    bool b_vec = rhs_info.IsVmi();
     if (!a_vec && !b_vec) {
       // Lane-uniform folds stay scalar with the TIR semantics of the node.
       if (vmi_name == "vadd") {
@@ -2455,9 +2633,8 @@ private:
       if (vmi_name == "vmul") {
         return a * b;
       }
-      if (vmi_name == "vdiv") {
+      if (vmi_name == "vdiv")
         return div(a, b);
-      }
       ICHECK(false) << "[VectorizeParallelToPTO] internal error: unknown "
                        "binary op "
                     << vmi_name;
@@ -2467,16 +2644,12 @@ private:
 
   PrimExpr EmitBinary(PrimExpr a, PrimExpr b, const std::string &vmi_name,
                       Array<Stmt> *pre) {
-    const bool a_vec = a.dtype().lanes() > 1;
-    const bool b_vec = b.dtype().lanes() > 1;
-    if (a_vec && !b_vec) {
-      b = BroadcastToLanes("brc", b, pre);
-    } else if (!a_vec && b_vec) {
-      a = BroadcastToLanes("brc", a, pre);
-    }
+    int64_t width = std::max(Info(a).logical_lanes, Info(b).logical_lanes);
+    a = ToVmiWidth(a, width, pre);
+    b = ToVmiWidth(b, width, pre);
     return EmitBind(vmi_name,
-                    Call(VectorDType(a.dtype().element_of(), lanes_),
-                         VmiOp(vmi_name), {a, b, active_mask_}),
+                    Call(a.dtype(), VmiOp(vmi_name),
+                         {a, b, width == 1 ? GetFullMask(1) : active_mask_}),
                     pre);
   }
 
@@ -2524,16 +2697,24 @@ private:
                Array<Stmt> *pre) {
     Var result(name + "_" + std::to_string(tmp_counter_++), value.dtype());
     pre->push_back(Bind(result, value));
+    if (const auto *call = value.as<CallNode>())
+      if (const auto *op = call->op.as<OpNode>();
+          op && std::string(op->name).rfind("tl.vmi.", 0) == 0)
+        value_infos_[result] = pto::ValueInfo::Vmi(value.dtype());
     return result;
   }
 
+  pto::PtoReducerStates reducers_;
+  std::unordered_map<Var, Buffer, ObjectPtrHash, ObjectPtrEqual> vf_buffers_;
+  pto::ValueInfoMap value_infos_;
+  std::map<int64_t, Var> full_masks_;
+  Array<Stmt> mask_prelude_;
   pto::ParallelStorageQuery storage_;
   For current_unit_;
   std::unordered_map<Var, Buffer, ObjectPtrHash, ObjectPtrEqual> promoted_;
   Map<Var, PrimExpr> branch_binds_;
   arith::Analyzer root_analyzer_;
   arith::Analyzer *analyzer_ = &root_analyzer_;
-  Var shared_mask_; // one full mask per VF, shared by all units
 
   // Per-unit state.
   Var loop_var_;
@@ -2548,6 +2729,7 @@ private:
   bool relaxed_minmax_ = true;
   int tmp_counter_ = 0;
   int64_t current_vf_lanes_ = 0;
+
   std::unordered_set<Var, ObjectPtrHash, ObjectPtrEqual> parameters_;
   std::vector<Buffer> active_allocations_;
   BufferVersionMap buffer_versions_;

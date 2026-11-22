@@ -72,6 +72,8 @@ public:
 private:
   pto::ParallelStorageQuery storage_;
   For current_unit_;
+  pto::PtoReducerStates reducers_;
+  pto::ValueInfoMap region_values_;
 
   // Function-level pre-scan for AllocBuffer nodes carrying the
   // tirx.volatile annotation. Presence of the annotation marks the
@@ -357,7 +359,7 @@ private:
                 const pto_analysis::PtoInverseMapping &mapping,
                 const std::set<const VarNode *> &external_defs)
         : parent_(parent), loop_var_(loop_var), mapping_(mapping),
-          external_defs_(external_defs) {
+          external_defs_(external_defs), value_infos_(parent->region_values_) {
       // In a 2D unit `loop_var` is the vectorized coordinate; the
       // other one is kept as a serial loop and classifies as uniform.
       if (mapping.is_2d) {
@@ -414,9 +416,11 @@ private:
       WithGroup<arith::ConstraintContext> assumptions;
       pto::EnterPtoAssumption(&assumptions, parent_->analyzer_, op);
       Map<Var, Integer> saved_classified = classified_;
+      auto saved_values = value_infos_;
       StmtExprVisitor::VisitStmt_(op);
       bind_env_ = std::move(saved_env);
       classified_ = std::move(saved_classified);
+      value_infos_ = std::move(saved_values);
     }
     // The StmtVisitor base class already dispatches several node
     // kinds (AllocBuffer/DeclBuffer/...) so VisitStmtDefault_ alone is
@@ -604,11 +608,12 @@ private:
       // (whitelist, cast plans, operation types, lane classification) — the
       // same entry as Evaluate and store values. The classification is
       // registered only after the analysis succeeded.
-      pto_analysis::LaneUse use = CheckComputeValue(
+      pto::ValueInfo info = CheckComputeValue(
           op->value, "bind `" + op->var->name_hint + "` value");
       bind_env_.Set(op->var, op->value);
       classified_.Set(op->var,
-                      Integer(use == pto_analysis::LaneUse::kUniform ? 0 : 1));
+                      Integer(info.kind == pto::ValueKind::kScalar ? 0 : 1));
+      value_infos_[op->var] = info;
       StmtExprVisitor::VisitStmt_(op);
     }
     void VisitStmt_(const EvaluateNode *op) final {
@@ -625,7 +630,7 @@ private:
       auto rhs_use = CheckComputeValue(op->value, "store value");
       auto kind =
           parent_->storage_.Classify(op->buffer, parent_->current_unit_);
-      if (rhs_use == pto_analysis::LaneUse::kUniform &&
+      if (rhs_use.kind == pto::ValueKind::kScalar &&
           (kind == pto::StorageClass::kPrivate ||
            kind == pto::StorageClass::kUB))
         pto_analysis::CheckBroadcastDType(
@@ -650,6 +655,8 @@ private:
     // definition environment, classification cache and guards.
     pto_analysis::LaneUseContext MakeLaneUseContext() {
       pto_analysis::LaneUseContext ctx;
+      ctx.storage_values = &parent_->reducers_.storage_values;
+      ctx.value_infos = &value_infos_;
       ctx.storage = &parent_->storage_;
       ctx.unit = parent_->current_unit_;
       ctx.loop_var = loop_var_;
@@ -669,9 +676,11 @@ private:
     void VisitArmScoped(const Stmt &arm) {
       Map<Var, PrimExpr> saved_env = bind_env_;
       Map<Var, Integer> saved_classified = classified_;
+      auto saved_values = value_infos_;
       StmtExprVisitor::VisitStmt(arm);
       bind_env_ = std::move(saved_env);
       classified_ = std::move(saved_classified);
+      value_infos_ = std::move(saved_values);
     }
 
     // One admission entry for every compute-value position (Bind RHS,
@@ -680,7 +689,7 @@ private:
     // BufferLoad through the shared address analysis, so an unsupported access
     // in a condition is reported here. `what` is the diagnostic prefix for the
     // position.
-    pto_analysis::LaneUse CheckComputeValue(const PrimExpr &value,
+    pto::ValueInfo CheckComputeValue(const PrimExpr &value,
                                             const std::string &what) {
       if (auto reason = pto_analysis::FindUnsupportedExprNode(value)) {
         parent_->Fail("expression", what + ": " + reason.value());
@@ -703,7 +712,11 @@ private:
         oss << what << " has unsupported scalar dtype " << value.dtype();
         parent_->Fail("dtype", oss.str());
       }
-      return use;
+      if (parent_->reducers_.accumulators.empty())
+        return use == pto::LaneUse::kVarying
+                   ? pto::ValueInfo::Vmi(mapping_.lanes)
+                   : pto::ValueInfo{};
+      return pto::AnalyzeComputeValue(value, &ctx);
     }
 
     /*! The two-operand value nodes, one shared recursion shape: both
@@ -1039,6 +1052,11 @@ private:
           } else {
             context.value_kind = pto_analysis::CastValueKind::kVectorVmi;
             context.logical_lanes = parent_->mapping_.lanes;
+            if (!parent_->parent_->reducers_.accumulators.empty()) {
+              auto ctx = parent_->MakeLaneUseContext();
+              auto info = pto::AnalyzeComputeValue(op->value, &ctx);
+              context = {info.kind, info.logical_lanes};
+            }
           }
           std::string why;
           auto plan = pto_analysis::PlanValueCast(op, context, &why);
@@ -1128,6 +1146,18 @@ private:
                         "non-trivial access predicate: buffer `" + buffer->name +
                             "` carries an access predicate that is not provably true");
         }
+      }
+      if (pto::AnalyzeReducerAccess(parent_->reducers_, buffer, indices,
+                                    parent_->storage_, &analyzer_, bind_env_)
+              .defined())
+        return;
+      if (parent_->reducers_.storage_values.count(buffer->data)) {
+        parent_->storage_.ResolveSlot(buffer, indices, &analyzer_, bind_env_);
+        if (is_write)
+          parent_->Fail(
+              "memory access",
+              "PTO reducer result/seed cannot be written inside Parallel");
+        return;
       }
       auto kind = parent_->storage_.Classify(buffer, parent_->current_unit_);
       if (kind == pto::StorageClass::kPrivate ||
@@ -1225,6 +1255,7 @@ private:
     // Classification recorded at each Bind definition
     // (0 = uniform, 1 = varying) for this unit.
     Map<Var, Integer> classified_;
+    pto::ValueInfoMap value_infos_;
     // The lexical definition snapshot at the unit's position —
     // params, buffer data pointers, and every definition (outer loop
     // vars, thread_extent bindings, binds, allocations) that is in scope
@@ -1415,7 +1446,8 @@ private:
     // Shared region scan: same implementation as Vectorize.
     const Stmt &region = op->body;
     pto_analysis::PtoRegionScan scan = pto_analysis::ScanPtoRegion(region);
-    if (!scan.has_any_parallel && !scan.has_direct_reduce && !scan.has_fill) {
+    if (!scan.has_any_parallel && !scan.has_direct_reduce && !scan.has_fill &&
+        !op->annotations.count(attr::kPtoReducerStates)) {
       // Pure hand-written VMI region (possibly with control flow): skipped
       // entirely; no lanes annotation required.
       defs_ = std::move(saved);
@@ -1437,6 +1469,10 @@ private:
     current_lanes_ = lanes;
     SetRegionContext(); // refresh the region context with the lane count
 
+    auto saved_reducers = reducers_;
+    auto saved_values = region_values_;
+    reducers_ = pto::CollectReducerStates(GetRef<SBlock>(op), storage_);
+    region_values_.clear();
     // Region-level checks across the whole converting region.
     RegionVisitor region_visitor(this, saved);
     region_visitor(region);
@@ -1449,6 +1485,8 @@ private:
         << "[VerifyParallelToPTO] internal error: region walk and unit "
            "scan disagree on the unit count";
     defs_ = std::move(saved);
+    reducers_ = std::move(saved_reducers);
+    region_values_ = std::move(saved_values);
   }
 
   // ------------------------------------------------------------------
@@ -1594,16 +1632,72 @@ private:
     unit_visitor(body_to_verify);
   }
 
+  pto::ValueInfo CheckRegionInput(const PrimExpr &value) {
+    using pto::ValueKind;
+    if (value.as<IntImmNode>() || value.as<FloatImmNode>())
+      return {};
+    if (const auto *var = value.as<VarNode>()) {
+      auto it = region_values_.find(GetRef<Var>(var));
+      return it == region_values_.end() ? pto::ValueInfo{} : it->second;
+    }
+    if (const auto *load = value.as<BufferLoadNode>()) {
+      if (load->predicate.defined() && !is_one(load->predicate.value()))
+        Fail("memory access", "region-level predicated load is unsupported");
+      auto kind = storage_.Classify(load->buffer);
+      if (kind == pto::StorageClass::kExternal)
+        storage_.ResolveSlot(load->buffer, load->indices, analyzer_);
+      else if (kind != pto::StorageClass::kUB)
+        Fail("memory access", "unsupported region-level source storage");
+      auto it = reducers_.storage_values.find(load->buffer->data);
+      if (it != reducers_.storage_values.end()) {
+        if (it->second.logical_lanes != 1)
+          Fail("expression",
+               "VL-lane reducer state cannot be a region-level input");
+        return it->second;
+      }
+      return {};
+    }
+    Fail("expression",
+         "ordinary data arithmetic outside Parallel unit is unsupported");
+  }
+
+  void CheckRegionCondition(const PrimExpr &condition, const char *wrapper) {
+    SetRegionContext();
+    if (reducers_.accumulators.empty())
+      return;
+    DataType dtype = condition.dtype();
+    if (!dtype.is_scalar() ||
+        !(dtype.is_bool() || dtype.is_int() || dtype.is_uint()))
+      Fail("control flow",
+           std::string(wrapper) + " requires a scalar integer predicate");
+    // UsesVar also visits the data Var of each BufferLoad. A UB load keeps
+    // its scalar storage identity even if a one-lane vstore wrote the value.
+    UsesVar(condition, [&](const VarNode *node) {
+      Var var = GetRef<Var>(node);
+      auto alias = region_values_.find(var);
+      auto storage = reducers_.storage_values.find(var);
+      if ((alias != region_values_.end() &&
+           alias->second.IsVmi()) ||
+          (storage != reducers_.storage_values.end() &&
+           storage->second.IsVmi())) {
+        std::ostringstream message;
+        message
+            << "region-level " << wrapper << " condition " << condition
+            << " depends on VMI value " << var
+            << "; use a scalar predicate or compare the result inside Parallel";
+        Fail("control flow", message.str());
+      }
+      return false;
+    });
+  }
+
   // Walk the converting region in statement order, mirroring the wrapper
   // kinds DiscoverUnits descends (For/SeqStmt/AttrStmt/SBlock/
   // SBlockRealize). Definitions before a unit (flat binds, serial loop
   // vars, allocations) are registered as encountered so each unit is
   // verified against the environment at its position. Parallel Fors are
   // the discovered units themselves; IfThenElse/While cannot contain
-  // units (the scan rejected that), and unit bodies belong to the
-  // UnitVisitor. General expression legality is not re-checked here: the
-  // frontend/TIR checks own it, and the unit visitor classifies every
-  // expression it converts.
+  // units (the scan rejected that), and unit bodies belong to the UnitVisitor.
   void WalkRegion(const Stmt &stmt, const std::vector<For> &units,
                   int64_t lanes, size_t *next_unit) {
     // This walk does not use VisitStmt, so maintain the same allocation
@@ -1631,11 +1725,13 @@ private:
         return;
       }
       std::set<const VarNode *> saved = defs_;
+      auto saved_values = region_values_;
       defs_.insert(for_node->loop_var.get());
       pto_analysis::ScopedPtoLoopBounds loop_bounds(analyzer_,
                                                     GetRef<For>(for_node));
       WalkRegion(for_node->body, units, lanes, next_unit);
       defs_ = std::move(saved);
+      region_values_ = std::move(saved_values);
       return;
     }
     if (stmt.as<AssertStmtNode>() != nullptr) {
@@ -1654,16 +1750,19 @@ private:
       WithGroup<arith::ConstraintContext> assumptions;
       pto::EnterPtoAssumption(&assumptions, analyzer_, attr);
       std::set<const VarNode *> saved = defs_;
+      auto saved_values = region_values_;
       BufferVersionMap saved_versions = buffer_versions_;
       if (attr->attr_key == tl::attr::kBufferVersion)
         ApplyBufferVersionAttr(GetRef<AttrStmt>(attr));
       WalkRegion(attr->body, units, lanes, next_unit);
       buffer_versions_ = std::move(saved_versions);
       defs_ = std::move(saved);
+      region_values_ = std::move(saved_values);
       return;
     }
     if (const auto *block = stmt.as<SBlockNode>()) {
       std::set<const VarNode *> saved = defs_;
+      auto saved_values = region_values_;
       for (const auto &iv : block->iter_vars) {
         defs_.insert(iv->var.get());
       }
@@ -1673,10 +1772,12 @@ private:
       }
       WalkRegion(block->body, units, lanes, next_unit);
       defs_ = std::move(saved);
+      region_values_ = std::move(saved_values);
       return;
     }
     if (const auto *realize = stmt.as<SBlockRealizeNode>()) {
       std::set<const VarNode *> saved = defs_;
+      auto saved_values = region_values_;
       for (const auto &iv : realize->block->iter_vars) {
         defs_.insert(iv->var.get());
       }
@@ -1686,6 +1787,7 @@ private:
       }
       WalkRegion(realize->block->body, units, lanes, next_unit);
       defs_ = std::move(saved);
+      region_values_ = std::move(saved_values);
       return;
     }
     if (const auto *bind = stmt.as<BindNode>()) {
@@ -1708,6 +1810,8 @@ private:
              "lowering inside SIMD_VF; put the casts directly in T.fill or "
              "use a lane-varying T.Parallel value");
       }
+      if (!reducers_.accumulators.empty())
+        region_values_[bind->var] = CheckRegionInput(bind->value);
       defs_.insert(bind->var.get());
       return;
     }
@@ -1720,7 +1824,43 @@ private:
       defs_.insert(decl->buffer->data.get());
       return;
     }
-    if (stmt.as<BufferStoreNode>() != nullptr) {
+    if (const auto *store = stmt.as<BufferStoreNode>()) {
+      SetRegionContext();
+      if (!reducers_.accumulators.empty()) {
+        auto info = CheckRegionInput(store->value);
+        if (store->predicate.defined() && !is_one(store->predicate.value()))
+          Fail("memory access", "region-level predicated store is unsupported");
+        auto kind = storage_.Classify(store->buffer);
+        if (kind != pto::StorageClass::kExternal &&
+            kind != pto::StorageClass::kUB)
+          Fail("memory access", "unsupported region-level destination storage");
+        auto data = store->buffer->data;
+        if (reducers_.accumulators.count(data)) {
+          bool identity = false;
+          for (const auto &site : reducers_.finalizes)
+            if (site->accumulator->buffer->data.same_as(data))
+              identity |= StructuralEqual()(
+                  store->value,
+                  ReducerV2Identity(site->op, store->buffer->dtype));
+          if (!identity)
+            Fail("reducer", "accumulator initialization must use its identity");
+        } else {
+          bool seed = false;
+          for (const auto &site : reducers_.finalizes)
+            seed |= site->seed.defined() &&
+                    site->seed.value()->buffer->data.same_as(data);
+          if (seed)
+            reducers_.storage_values[data] = info;
+          else if (info.IsVmi() &&
+                   !reducers_.storage_values.count(data) &&
+                   store->buffer.scope() != "shared" &&
+                   store->buffer.scope() != "shared.dyn")
+            Fail("reducer", "one-lane result requires a VMI destination");
+        }
+        if (store->buffer.scope() == "local" ||
+            store->buffer.scope() == "local.var")
+          storage_.ResolveSlot(store->buffer, store->indices, analyzer_);
+      }
       return;
     }
     if (const auto *eval = stmt.as<EvaluateNode>()) {
@@ -1740,6 +1880,9 @@ private:
           } catch (const pto_analysis::PtoAnalysisError &error) {
             Fail("fill/clear", error.what());
           }
+        } else if (!reducers_.accumulators.empty() &&
+                   !call->op.same_as(PtoFinalizeReducerOp::Get())) {
+          CheckRegionInput(eval->value);
         }
       }
       return;
@@ -1748,22 +1891,30 @@ private:
       // A Parallel under control flow is rejected by ScanPtoRegion, so
       // the branches carry plain statements only; branch-local
       // definitions must not leak to later siblings.
+      CheckRegionCondition(ite->condition, "If");
       {
         std::set<const VarNode *> saved = defs_;
+        auto saved_values = region_values_;
         WalkRegion(ite->then_case, units, lanes, next_unit);
         defs_ = std::move(saved);
+        region_values_ = std::move(saved_values);
       }
       if (ite->else_case.defined()) {
         std::set<const VarNode *> saved = defs_;
+        auto saved_values = region_values_;
         WalkRegion(ite->else_case.value(), units, lanes, next_unit);
         defs_ = std::move(saved);
+        region_values_ = std::move(saved_values);
       }
       return;
     }
     if (const auto *while_node = stmt.as<WhileNode>()) {
+      CheckRegionCondition(while_node->condition, "While");
       std::set<const VarNode *> saved = defs_;
+      auto saved_values = region_values_;
       WalkRegion(while_node->body, units, lanes, next_unit);
       defs_ = std::move(saved);
+      region_values_ = std::move(saved_values);
       return;
     }
   }
