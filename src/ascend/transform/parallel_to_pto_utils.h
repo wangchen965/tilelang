@@ -285,8 +285,17 @@ bool IsSupportedVectorBinaryOp(const std::string &vmi_op, DataType dtype);
 bool ContainsRuntimeValue(const PrimExpr &expr);
 bool IsFloatFamily(DataType dtype);
 
-/*! TIR calls with PTO Parallel bit-preserving lowering. */
-enum class PtoBitOp { kNone, kReinterpret };
+/*! TIR calls with PTO Parallel bitwise or bit-preserving lowering. */
+enum class PtoBitOp {
+  kNone,
+  kAnd,
+  kOr,
+  kXor,
+  kNot,
+  kShiftLeft,
+  kShiftRight,
+  kReinterpret
+};
 
 PtoBitOp GetPtoBitOp(const tirx::Call &call);
 

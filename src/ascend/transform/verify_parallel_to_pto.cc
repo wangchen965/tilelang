@@ -712,6 +712,18 @@ private:
           }
           return;
         }
+        if (const auto *div = e.as<FloorDivNode>()) {
+          check(div->a);
+          check(div->b);
+          CheckOneOp("vfloordiv", div->dtype, div->a, div->b);
+          return;
+        }
+        if (const auto *mod = e.as<FloorModNode>()) {
+          check(mod->a);
+          check(mod->b);
+          CheckOneOp("vfloormod", mod->dtype, mod->a, mod->b);
+          return;
+        }
         if (const auto *cast = e.as<CastNode>()) {
           check(cast->value);
           return;
