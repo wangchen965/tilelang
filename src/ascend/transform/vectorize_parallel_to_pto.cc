@@ -64,7 +64,6 @@
  */
 
 #include <tvm/tirx/analysis.h>
-#include <tvm/tirx/builtin.h>
 #include <tvm/tirx/op.h>
 #include <tvm/tirx/stmt_functor.h>
 #include <tvm/tirx/transform.h>
@@ -204,7 +203,9 @@ private:
       if (const auto *call = n.as<CallNode>()) {
         const auto *op = call->op.as<OpNode>();
         const std::string name = op != nullptr ? op->name : "";
-        if (kDiscardable.count(name) == 0) {
+        if (kDiscardable.count(name) == 0 &&
+            pto_analysis::GetPtoBitOp(GetRef<Call>(call)) ==
+                pto_analysis::PtoBitOp::kNone) {
           discardable = false;
         }
       }
@@ -990,6 +991,11 @@ private:
       return ConvertBinary(div->a, div->b, "vdiv", pre);
     }
     if (const auto *call = expr.as<CallNode>()) {
+      Call value = GetRef<Call>(call);
+      auto bit_op = pto_analysis::GetPtoBitOp(value);
+      if (bit_op != pto_analysis::PtoBitOp::kNone) {
+        return ConvertBitOp(value, bit_op, pre);
+      }
       // Lane-mask boolean combinations come first. They are not unary
       // math, so the strict unary-math mapping below must not see them
       // (it only covers fabs/exp/log/sqrt).
@@ -1029,23 +1035,22 @@ private:
             },
             mask_op, pre);
       }
-      // Hardware-backed unary math (fabs/exp/log/sqrt); the dtype matrix
-      // mirrors the ISA documentation (see IsSupportedVectorUnaryOp).
+      // Unary math preserves the operand's lanes.
       auto call_op = call->op.as<Op>();
       ICHECK(call_op.has_value())
           << "[VectorizeParallelToPTO] internal error: non-Op call passed "
              "Verify: "
           << expr;
+      PrimExpr a = ConvertExpr(call->args[0], pre);
+      if (a.dtype().lanes() == 1) {
+        return Call(expr.dtype(), call->op, {a});
+      }
       const char *unary =
           pto_analysis::VectorUnaryVmiOpName(call_op.value()->name);
       ICHECK(unary != nullptr)
           << "[VectorizeParallelToPTO] internal error: call passed Verify "
              "without a VMI mapping: "
           << call_op.value()->name;
-      PrimExpr a = ConvertExpr(call->args[0], pre);
-      if (a.dtype().lanes() == 1) {
-        return Call(expr.dtype(), call->op, {a});
-      }
       return EmitBind(unary,
                       Call(VectorDType(expr.dtype().element_of(), lanes_),
                            VmiOp(unary), {a, active_mask_}),
@@ -1096,6 +1101,18 @@ private:
         ICHECK_EQ(current.dtype().element_of(), step.from)
             << "[VectorizeParallelToPTO] internal error: Cast step expects "
             << step.from << ", got " << current.dtype().element_of();
+        if (step.op == pto_analysis::VectorCastOp::kClampToInt8) {
+          auto bound = [&](const char *op, int value) {
+            return EmitBind(
+                op,
+                Call(current.dtype(), VmiOp(op),
+                     {current, IntImm(step.from, value), active_mask_}),
+                pre);
+          };
+          current = bound("vmaxs", -128);
+          current = bound("vmins", 127);
+          continue;
+        }
         Map<String, ObjectRef> attrs;
         attrs.Set("to_dtype", StringImm(TvmDtypeName(step.to)));
         PrimExpr call;
@@ -1388,6 +1405,25 @@ private:
   static bool IsReusableOperand(const PrimExpr &e) {
     return e.as<VarNode>() != nullptr || e.as<IntImmNode>() != nullptr ||
            e.as<FloatImmNode>() != nullptr;
+  }
+
+  PrimExpr ConvertBitOp(const Call &call, pto_analysis::PtoBitOp op,
+                        Array<Stmt> *pre) {
+    ICHECK(op == pto_analysis::PtoBitOp::kReinterpret);
+    PrimExpr value = ConvertExpr(call->args[0], pre);
+    const bool vector = value.dtype().lanes() > 1;
+    const DataType dtype = call->dtype;
+    if (dtype == call->args[0].dtype()) {
+      return value;
+    }
+    if (!vector) {
+      return Call(dtype, call->op, {value}, call->span);
+    }
+    return EmitBind("reinterpret",
+                    Call(VectorDType(dtype, lanes_), VmiOp("vinterpret_cast"),
+                         {value},
+                         {{"to_dtype", StringImm(TvmDtypeName(dtype))}}),
+                    pre);
   }
 
   PrimExpr ConvertBinary(const PrimExpr &lhs, const PrimExpr &rhs,

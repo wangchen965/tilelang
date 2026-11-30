@@ -599,6 +599,28 @@ bool IsSupportedFloat8(DataType dtype) {
   return dtype.is_float8_e4m3fn() || dtype.is_float8_e5m2();
 }
 
+PtoBitOp GetPtoBitOp(const Call &call) {
+  if (call->op.same_as(builtin::reinterpret())) {
+    return PtoBitOp::kReinterpret;
+  }
+  return PtoBitOp::kNone;
+}
+
+static void CheckPtoBitOp(const Call &call, PtoBitOp op) {
+  ICHECK(op == PtoBitOp::kReinterpret);
+  if (call->args.size() != 1U || !call->annotations.empty()) {
+    throw PtoAnalysisError(
+        "tirx.reinterpret expects one operand and no annotations");
+  }
+  const DataType from = call->args[0].dtype();
+  const DataType to = call->dtype;
+  if (!IsSupportedElementDType(from) || !IsSupportedElementDType(to) ||
+      from.bits() != to.bits()) {
+    throw PtoAnalysisError(
+        "tirx.reinterpret requires supported element types of equal width");
+  }
+}
+
 namespace {
 
 // Whitelist check for *value* expressions. A
@@ -644,8 +666,8 @@ public:
       unsupported = std::string("unsupported expression node `") + kind +
                     "` (admits buffer loads, constants, scalars, loop "
                     "indices, Add, Sub, Mul, Div, fabs/exp/log/sqrt, Cast, "
-                    "Select, comparisons, Min/Max, And/Or/Not and the "
-                    "bitwise mask-combine calls)";
+                    "reinterpret, Select, comparisons, Min/Max, "
+                    "And/Or/Not and the bitwise mask-combine calls)";
     }
   }
   void VisitExpr_(const ModNode *) final { MarkUnsupported("Mod"); }
@@ -671,6 +693,20 @@ public:
   void VisitExpr_(const ShuffleNode *) final { MarkUnsupported("Shuffle"); }
   void VisitExpr_(const ReduceNode *) final { MarkUnsupported("Reduce"); }
   void VisitExpr_(const CallNode *op) final {
+    Call call = GetRef<Call>(op);
+    PtoBitOp bit_op = GetPtoBitOp(call);
+    if (bit_op != PtoBitOp::kNone) {
+      try {
+        CheckPtoBitOp(call, bit_op);
+      } catch (const PtoAnalysisError &err) {
+        if (!unsupported) {
+          unsupported = err.what();
+        }
+        return;
+      }
+      ExprVisitor::VisitExpr_(op);
+      return;
+    }
     if (auto call_op = op->op.as<Op>()) {
       const std::string &name = call_op.value()->name;
       // Boolean combine on lane masks (tirx.bitwise_*; table above).
@@ -717,7 +753,8 @@ public:
       }
       if (!unsupported.has_value()) {
         unsupported = "unsupported Call `" + name +
-                      "` (only tirx.fabs/exp/log/sqrt are vectorizable)";
+                      "` (only tirx.fabs/exp/log/sqrt and tirx.reinterpret are "
+                      "vectorizable)";
       }
     }
   }
@@ -1045,10 +1082,20 @@ LaneUse AnalyzeLaneUseImpl(const PrimExpr &expr, LaneUseContext *ctx,
       return LaneUse::kUnknown;
     }
   }
-  // Hardware-backed unary math shares the whitelist's contract (float32
-  // tirx.fabs/exp/log/sqrt; the shared VectorUnaryVmiOpName table):
-  // recurse into the single operand.
   if (const auto *call = expr.as<CallNode>()) {
+    if (GetPtoBitOp(GetRef<Call>(call)) != PtoBitOp::kNone) {
+      LaneUse use = LaneUse::kUniform;
+      for (const PrimExpr &arg : call->args) {
+        LaneUse arg_use = AnalyzeLaneUseImpl(arg, ctx, reason, metadata_mode);
+        if (arg_use == LaneUse::kUnknown) {
+          return arg_use;
+        }
+        if (arg_use == LaneUse::kVarying) {
+          use = arg_use;
+        }
+      }
+      return use;
+    }
     if (auto call_op = call->op.as<Op>()) {
       const std::string &name = call_op.value()->name;
       if (VectorUnaryVmiOpName(name) != nullptr) {
@@ -1297,7 +1344,6 @@ namespace {
  * lowers `round`/`sat` to StringImm/IntImm) and plain Python values (a raw
  * `annotations={...}` map) — so both spellings are accepted here. */
 struct CastAttributes {
-  /*! The `round` annotation was present (even when its value is empty). */
   bool has_round_key = false;
   /*! A non-empty rounding mode was requested. An empty string is the
    * frontend's way of saying "use the backend default", which is not the same
@@ -1398,15 +1444,6 @@ bool NormalizeCastRounding(const std::string &raw, std::string *token,
   }
   *why = "rounding mode \"" + raw + "\" has no PTO vcvt meaning";
   return false;
-}
-
-/*! Rounding tokens the FP8 narrowing policy accepts. The conversion
- * instructions the FP8 target exposes are FP32 <-> FP8; the matrix is the
- * intersection of the PTODSL vcvt interface with that support, so the source
- * is always float32 and only the rounding modes below are expressible. */
-const std::set<std::string> &Fp8AllowedRoundings() {
-  static const std::set<std::string> kAllowed = {"R", "A", "H", "Z"};
-  return kAllowed;
 }
 
 bool IsVmiLogicalLaneCount(int64_t lanes) {
@@ -1536,10 +1573,11 @@ Optional<CastPlan> PlanScalarValueCast(const CastNode *cast,
   return reject(pair + ": no scalar conversion exists for this dtype pair");
 }
 
-Optional<CastPlan>
-PlanVectorValueCast(const CastNode *cast, const CastContext &context,
-                    const CastAttributes &attrs, const std::string &round_token,
-                    const std::string &pair, std::string *reason) {
+Optional<CastPlan> PlanVectorValueCast(const CastNode *cast,
+                                       const CastAttributes &attrs,
+                                       const std::string &round_token,
+                                       const std::string &pair,
+                                       std::string *reason) {
   const DataType from = cast->value.dtype();
   const DataType to = cast->dtype;
   auto reject = [&](const std::string &why) {
@@ -1588,88 +1626,85 @@ PlanVectorValueCast(const CastNode *cast, const CastContext &context,
         {VectorCastOp::kIntegerReinterpret, intermediate, to, "", ""});
     return CastPlan{plan};
   }
+  const DataType f32 = DataType::Float(32);
+  const DataType i16 = DataType::Int(16);
+  const DataType i32 = DataType::Int(32);
+  const auto is_quant_int = [&](DataType type) {
+    return type == i32 || type == i16 || type == DataType::Int(8) ||
+           type == DataType::UInt(8);
+  };
+  const std::string saturation = attrs.sat ? "SAT" : "NOSAT";
+  VectorCastPlan plan;
+  if (from == f32 && is_quant_int(to)) {
+    if (round_token == "H") {
+      return reject(pair + ": unsupported rounding mode H");
+    }
+    // A5 has no F32-to-byte instruction. Round once to a signed halfword,
+    // then narrow the integer with the requested overflow behavior.
+    const DataType rounded = to.bits() == 8 ? i16 : to;
+    plan.steps.push_back({VectorCastOp::kNonIntegerConvert, from, rounded,
+                          attrs.has_round_mode ? round_token : "Z",
+                          saturation});
+    if (rounded != to) {
+      // A5 only has an unsigned byte destination for saturating integer
+      // narrowing. Clamp signed bytes in i16 before taking their low bits.
+      const bool clamp = to.is_int() && attrs.sat;
+      if (clamp) {
+        plan.steps.push_back({VectorCastOp::kClampToInt8, i16, i16, "", ""});
+      }
+      plan.steps.push_back({VectorCastOp::kIntegerTruncate, rounded, to, "",
+                            clamp ? "NOSAT" : saturation});
+    }
+    return CastPlan{plan};
+  }
+  const bool int_to_float = is_quant_int(from) && to == f32;
   const bool from_fp8 = IsSupportedFloat8(from);
   const bool to_fp8 = IsSupportedFloat8(to);
-  if (from_fp8 || to_fp8) {
-    if (from_fp8 && to_fp8) {
-      return reject(pair + ": conversions between the two FP8 types are not "
-                           "supported (they are not a reinterpretation)");
+  const bool from_half = IsHalfOrBfloat16(from);
+  const bool to_half = IsHalfOrBfloat16(to);
+  if (int_to_float || (from_half && to == f32) ||
+      (from_fp8 && (to_half || to == f32))) {
+    if (attrs.has_round_mode || (from_fp8 && attrs.has_round_key)) {
+      return reject(pair + ": this direction does not accept a rounding mode");
     }
-    VectorCastPlan plan;
-    if (from_fp8 && to.is_float() && to.bits() == 32) {
-      // Exact widening: a real conversion with no options.  An explicit hint
-      // here cannot be honoured, so it is rejected rather than dropped.
-      if (attrs.has_round_key) {
-        return reject(pair + ": this direction does not accept a rounding "
-                             "mode");
-      }
-      if (attrs.has_sat) {
-        return reject(pair + ": this direction does not accept a saturation "
-                             "mode");
-      }
+    if (attrs.has_sat) {
+      return reject(pair +
+                    ": this direction does not accept a saturation mode");
+    }
+    DataType source = from;
+    if (int_to_float && from != i32) {
+      // Only signed i32 converts to f32. Zero-extend u8 before viewing it as
+      // i32.
+      source = from.is_uint() ? DataType::UInt(32) : i32;
       plan.steps.push_back(
-          {VectorCastOp::kNonIntegerConvert, from, to, "", ""});
-      return CastPlan{plan};
-    }
-    if (to_fp8) {
-      if (!(from.is_float() && from.bits() == 32)) {
-        return reject(pair + ": the FP8 conversion instructions take a "
-                             "float32 source; convert to float32 explicitly "
-                             "first");
+          {VectorCastOp::kIntegerExtend, from, source, "", ""});
+      if (source != i32) {
+        plan.steps.push_back(
+            {VectorCastOp::kIntegerReinterpret, source, i32, "", ""});
+        source = i32;
       }
-      const std::set<std::string> &allowed = Fp8AllowedRoundings();
-      const std::string token = attrs.has_round_mode ? round_token : "R";
-      if (allowed.count(token) == 0) {
-        std::ostringstream oss;
-        oss << pair << ": rounding mode " << token;
-        if (attrs.has_round_mode && attrs.round != token) {
-          oss << " (from round=\"" << attrs.round << "\")";
-        }
-        oss << " is not supported by the FP8 conversion policy";
-        return reject(oss.str());
-      }
-      plan.steps.push_back({VectorCastOp::kNonIntegerConvert, from, to, token,
-                            (attrs.has_sat && !attrs.sat) ? "NOSAT" : "SAT"});
-      return CastPlan{plan};
     }
-    return reject(pair + ": FP8 -> FP16/BF16 and FP8 <-> integer are out of "
-                         "scope; convert through float32 explicitly");
+    plan.steps.push_back(
+        {VectorCastOp::kNonIntegerConvert, source, to, "", ""});
+    return CastPlan{plan};
   }
-  const bool from_float = from.is_float() || from.is_bfloat16();
-  const bool to_float = to.is_float() || to.is_bfloat16();
-  if (from_float && to_float) {
-    if (attrs.has_round_mode) {
-      return reject(pair + ": this conversion does not accept a rounding mode");
+  if ((from == f32 || from_half) && (to_half || to_fp8)) {
+    const std::string rounding = attrs.has_round_mode ? round_token : "R";
+    if (rounding == "C" || rounding == "F" ||
+        (rounding == "H" && from == f32 && to_half)) {
+      return reject(pair + ": unsupported rounding mode " + rounding);
     }
-    const bool from_f32 = from.is_float() && from.bits() == 32;
-    const bool to_f32 = to.is_float() && to.bits() == 32;
-    VectorCastPlan plan;
-    if (!from_f32 && to_f32) {
-      if (attrs.has_sat) {
-        return reject(pair + ": this direction does not accept a saturation "
-                             "mode");
-      }
-      // A real conversion: empty options are not a no-op.
-      plan.steps.push_back(
-          {VectorCastOp::kNonIntegerConvert, from, to, "", ""});
-      return CastPlan{plan};
+    // BF16 covers the FP16 exponent range. This direction takes rounding only.
+    const bool takes_sat = !(from == DataType::Float(16) && to.is_bfloat16());
+    if (!takes_sat && attrs.has_sat) {
+      return reject(pair +
+                    ": this direction does not accept a saturation mode");
     }
-    if (from_f32 && !to_f32) {
-      if (attrs.has_sat && attrs.sat) {
-        return reject(pair + ": this conversion accepts only sat=False "
-                             "(NOSAT)");
-      }
-      // Pin R/NOSAT so the generated vcvt never depends on PTODSL defaults.
-      plan.steps.push_back(
-          {VectorCastOp::kNonIntegerConvert, from, to, "R", "NOSAT"});
-      return CastPlan{plan};
-    }
-    return reject(pair + ": cross-family f16 <-> bf16 narrowing has no "
-                         "validated rounding semantics; convert through "
-                         "float32 explicitly");
+    plan.steps.push_back({VectorCastOp::kNonIntegerConvert, from, to, rounding,
+                          takes_sat ? saturation : ""});
+    return CastPlan{plan};
   }
-  return reject(pair + ": float <-> integer conversions need per-combination "
-                       "rounding/overflow validation");
+  return reject(pair + ": unsupported vector cast");
 }
 
 } // namespace
@@ -1741,7 +1776,7 @@ Optional<CastPlan> PlanValueCast(const CastNode *cast,
   if (context.value_kind == CastValueKind::kScalar) {
     return PlanScalarValueCast(cast, attrs, pair, reason);
   }
-  return PlanVectorValueCast(cast, context, attrs, round_token, pair, reason);
+  return PlanVectorValueCast(cast, attrs, round_token, pair, reason);
 }
 
 std::optional<std::string> FindUnsupportedExprNode(const PrimExpr &expr) {

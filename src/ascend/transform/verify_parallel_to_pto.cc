@@ -760,6 +760,13 @@ private:
           return;
         }
         if (const auto *call = e.as<CallNode>()) {
+          if (pto_analysis::GetPtoBitOp(GetRef<Call>(call)) !=
+              pto_analysis::PtoBitOp::kNone) {
+            for (const PrimExpr &arg : call->args) {
+              check(arg);
+            }
+            return;
+          }
           if (auto call_op = call->op.as<Op>()) {
             const std::string &name = call_op.value()->name;
             // Boolean mask-combine calls (the shared
