@@ -53,10 +53,9 @@
  * rejected by Verify.
  *
  * Non-divisible extents use a per-chunk mask in the same loop. Continuous
- * vload is unmasked: the caller must provide initialized readable padding
- * for every complete logical vector. Indexed operations use the active
- * mask directly to limit memory accesses to active lanes.
- * Branch masks also leave the continuous load width unchanged.
+ * vload is unmasked and may read beyond the descriptor's active prefix.
+ * Indexed operations use the active mask to limit memory accesses.
+ * Branch masks leave the continuous load width unchanged.
  */
 
 #include <tvm/ffi/extra/structural_equal.h>
@@ -564,6 +563,19 @@ private:
                         {{"size", Integer(lanes)}})));
     full_masks_.emplace(lanes, mask);
     return mask;
+  }
+
+  Var Fp4PairMask() {
+    ICHECK(active_mask_.same_as(mask_var_));
+    int64_t width = pto_analysis::PtoPhysicalLanes(DataType::Float4E2M1FN(),
+                                                   lanes_);
+    if (unit_mapping_.tail_lanes == 0) {
+      return GetFullMask(width);
+    }
+    if (!fp4_pair_tail_mask_) {
+      fp4_pair_tail_mask_ = Var("fp4_pair_mask", DataType::Bool(width));
+    }
+    return *fp4_pair_tail_mask_;
   }
 
   pto::ValueInfo Info(const PrimExpr &value) const {
@@ -1097,6 +1109,7 @@ private:
     // Reset per-unit conversion state.
     current_unit_ = loop;
     promoted_.clear();
+    fp4_pair_tail_mask_.reset();
     for (const Buffer &old : storage_.PrivateAllocations(loop)) {
       storage_.CheckStorageV1(old);
       Buffer b = decl_buffer(old->shape, old->dtype.with_lanes(mapping.lanes),
@@ -1179,19 +1192,17 @@ private:
     }
     With<arith::ConstraintContext> unit_scope(analyzer_, unit_bounds);
 
-    // Decide once from the static extent. A tail-bearing unit keeps the
-    // existing element-wise remaining-mask loop, including its full chunks.
     const bool has_tail = mapping.tail_lanes != 0;
     Buffer remaining;
+    PrimExpr remaining_count;
     if (has_tail) {
       remaining =
           tirx::decl_buffer({IntImm(DataType::Int(32), 1)}, DataType::Int(32),
                             "remaining", "local.var");
-      mask_var_ = Var("mask", DataType::Bool(static_cast<int>(lanes_)));
-    } else {
-
-      mask_var_ = GetFullMask(lanes_);
+      remaining_count = BufferLoad(remaining, {make_zero(DataType::Int(32))});
     }
+    mask_var_ = has_tail ? Var("mask", DataType::Bool(lanes_))
+                         : GetFullMask(lanes_);
     active_mask_ = mask_var_;
 
     Array<Stmt> statements;
@@ -1200,22 +1211,37 @@ private:
     Stmt converted = DeadBindElim()(SeqStmt::Flatten(statements));
     converted = ShareFloorDivMod(converted);
     Array<Stmt> chunk_body;
-    if (has_tail) {
-      PrimExpr count = BufferLoad(remaining, {make_zero(DataType::Int(32))});
-      chunk_body.push_back(
-          Bind(mask_var_, Call(mask_var_.dtype(), VmiOp("create_mask"), {count},
-                               {{"size", IntImm(DataType::Int(32), lanes_)}})));
-      chunk_body.push_back(converted);
-      chunk_body.push_back(
-          BufferStore(remaining, count - IntImm(DataType::Int(32), lanes_),
-                      {make_zero(DataType::Int(32))}));
-    } else {
-      chunk_body.push_back(converted);
+    const bool uses_logical_tail =
+        has_tail && UsesVar(converted, [&](const VarNode *var) {
+          return var == mask_var_.get();
+        });
+    const bool uses_remaining = uses_logical_tail || fp4_pair_tail_mask_;
+    if (uses_remaining) {
+      if (uses_logical_tail) {
+        chunk_body.push_back(Bind(
+            mask_var_, Call(mask_var_.dtype(), VmiOp("create_mask"),
+                            {remaining_count}, {{"size", Integer(lanes_)}})));
+      }
+      if (fp4_pair_tail_mask_.has_value()) {
+        const int64_t pair_width =
+            pto_analysis::PtoPhysicalLanes(DataType::Float4E2M1FN(), lanes_);
+        chunk_body.push_back(
+            Bind(*fp4_pair_tail_mask_,
+                 Call((*fp4_pair_tail_mask_).dtype(), VmiOp("create_mask"),
+                      {floordiv(remaining_count, IntImm(DataType::Int(32), 2))},
+                      {{"size", IntImm(DataType::Int(32), pair_width)}})));
+      }
+    }
+    chunk_body.push_back(converted);
+    if (uses_remaining) {
+      chunk_body.push_back(BufferStore(
+          remaining, remaining_count - IntImm(DataType::Int(32), lanes_),
+          {make_zero(DataType::Int(32))}));
     }
     Stmt body = For(chunk, make_zero(chunk.dtype()),
                     IntImm(chunk.dtype(), mapping.chunk_count),
                     ForKind::kSerial, SeqStmt::Flatten(chunk_body));
-    if (has_tail) {
+    if (uses_remaining) {
       Stmt init = BufferStore(remaining,
                               IntImm(DataType::Int(32), mapping.logical_extent),
                               {make_zero(DataType::Int(32))});
@@ -1231,7 +1257,8 @@ private:
       body = For(kept_var, make_zero(kept_var.dtype()),
                  IntImm(kept_var.dtype(), kept_extent), ForKind::kSerial, body);
     }
-    return has_tail ? SeqStmt::Flatten(AllocBuffer(remaining), body) : body;
+    return uses_remaining ? SeqStmt::Flatten(AllocBuffer(remaining), body)
+                          : body;
   }
 
   // Substitute the analysis chunk placeholder with the unified loop's q.
@@ -1728,8 +1755,11 @@ private:
                                          : unit_mapping_.ActiveLanes(chunk_index_),
                              Integer(2)});
         Array<PrimExpr> args = {ToVmiWidth(value, extent, &pre), ptr, Integer(0)};
-        if (!point_store)
-          args.push_back(active_mask_);
+        if (!point_store) {
+          args.push_back(store->buffer->dtype.is_float4_e2m1fn()
+                             ? Fp4PairMask()
+                             : active_mask_);
+        }
         call = Call(DataType::Void(), VmiOp("vstore"), args);
       } else {
         value = ToVmiWidth(value, lanes_, &pre);
@@ -1961,16 +1991,14 @@ private:
            is_zero(access.original_offset))) {
         Array<PrimExpr> starts = access.start_indices.Map(
             [&](const PrimExpr &index) { return BindChunkToQ(index); });
-        PrimExpr ptr =
-            Call(DataType::Handle(), tl::access_ptr(),
-                 {ScalarBufferLoad(load->buffer, starts),
-                  IntImm(DataType::Int(32), static_cast<int>(lanes_)),
-                  IntImm(DataType::Int(32), 1)});
+        PrimExpr width = Integer(lanes_);
+        PrimExpr ptr = Call(DataType::Handle(), tl::access_ptr(),
+                            {ScalarBufferLoad(load->buffer, starts),
+                             unit_mapping_.ActiveLanes(chunk_index_),
+                             Integer(1)});
         return EmitBind("vload",
                         Call(VectorDType(load->dtype, lanes_), VmiOp("vload"),
-                             {ptr, IntImm(DataType::Int(32), 0)},
-                             {{"size", IntImm(DataType::Int(32),
-                                              static_cast<int>(lanes_))}}),
+                             {ptr, Integer(0)}, {{"size", width}}),
                         pre);
       }
       if (access.pattern == pto_analysis::AccessPattern::kIndexed) {
@@ -2726,6 +2754,7 @@ private:
    * root chunk/tail mask, narrowed by every enclosing lane-varying
    * conditional. Restored on every branch/shell exit. */
   Var active_mask_;
+  std::optional<Var> fp4_pair_tail_mask_;
   bool relaxed_minmax_ = true;
   int tmp_counter_ = 0;
   int64_t current_vf_lanes_ = 0;

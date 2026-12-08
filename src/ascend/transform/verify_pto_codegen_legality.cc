@@ -23,10 +23,10 @@
  *
  * This pass consumes the final device TIR after LowerDeviceKernelLaunch and
  * the final layout and UB rewrites. It currently checks destination alignment
- * for ordinary explicit-mask VMI stores of b8/b16/b32 data.
+ * for ordinary explicit-mask VMI stores of b8/b16/b32 or packed FP4 data.
  * Ordinary masked stores require provable 32-byte alignment. Stores selected
  * for 1PT_B8/B16/B32 writeback require natural element alignment (1/2/4 bytes):
- * the value must have 1/2/4/8 lanes and the mask must be a recognized
+ * the value must have 1/2/4/8 physical lanes and the mask must be a recognized
  * full-active seed with the same lane count. Bool data is excluded from this
  * check. The checker resolves byte addresses using the Analyzer facts at each
  * access. Shapes, layouts, masks and addresses are never modified. Functions
@@ -55,6 +55,7 @@
 
 #include "../target_utils.h"
 #include "ascend/op/builtin.h"
+#include "parallel_to_pto_utils.h"
 
 namespace tvm {
 namespace tl {
@@ -65,6 +66,28 @@ using namespace tirx;
 namespace {
 
 constexpr int kOrdinaryMaskedStoreAlignment = 32;
+
+bool IsSupportedPointerElementType(DataType dtype) {
+  return !dtype.is_void() && !dtype.is_handle() &&
+         (dtype.is_scalar() || dtype == DataType::Float4E2M1FN(2));
+}
+
+std::optional<PrimExpr> PointerOffsetInBytes(const PrimExpr &offset,
+                                             DataType dtype,
+                                             arith::Analyzer *analyzer) {
+  const DataType int64 = DataType::Int(64);
+  PrimExpr index = Cast(int64, offset);
+  const int elem_bits = dtype.bits() * dtype.lanes();
+  if (elem_bits == 4) {
+    // Logical FP4 descriptor over a byte-backed view: 2 logical elements = 1B.
+    // An odd logical offset is not byte-addressable.
+    if (!analyzer->CanProveEqual(floormod(index, IntImm(int64, 2)), 0)) {
+      return std::nullopt;
+    }
+    return floordiv(index, IntImm(int64, 2));
+  }
+  return index * IntImm(int64, elem_bits / 8);
+}
 
 enum class StoreMode {
   kOrdinaryMasked,
@@ -680,7 +703,7 @@ private:
         return std::nullopt;
       }
       DataType annotated = call->dtype;
-      if (!annotated.is_scalar() || annotated.is_handle()) {
+      if (!IsSupportedPointerElementType(annotated)) {
         return std::nullopt;
       }
       return annotated;
@@ -696,6 +719,10 @@ private:
     }
     if (n == "float8_e5m2")
       return DataType::Float8E5M2();
+    if (n == "float4_e2m1fn" || n == "float4_e2m1_t" ||
+        n == "float4_e2m1fnx2" || n == "float4_e2m1x2_t") {
+      return DataType::Float4E2M1FN(2);
+    }
     if (n == "int8")
       return DataType::Int(8);
     if (n == "uint8")
@@ -726,7 +753,7 @@ private:
       return std::nullopt;
     }
     DataType dtype = prim->dtype;
-    if (dtype.is_void() || dtype.is_handle() || dtype.lanes() != 1) {
+    if (!IsSupportedPointerElementType(dtype)) {
       return std::nullopt;
     }
     return dtype;
@@ -786,7 +813,9 @@ private:
       if (call->op.same_as(builtin::address_of())) {
         if (call->args.size() == 1U) {
           if (const auto *load = call->args[0].as<BufferLoadNode>()) {
-            DataType dtype = load->dtype.element_of();
+            DataType dtype = load->buffer->dtype.is_float4_e2m1fn()
+                                 ? DataType::Float4E2M1FN(2)
+                                 : load->dtype.element_of();
             if (!dtype.is_void() && !dtype.is_handle()) {
               return dtype;
             }
@@ -834,7 +863,7 @@ private:
     if (elem.is_bool()) {
       return match;
     }
-    const int bits = elem.bits();
+    const int bits = pto::PtoPhysicalElementBits(value_dtype);
     if (bits != 8 && bits != 16 && bits != 32) {
       return match;
     }
@@ -860,7 +889,8 @@ private:
       }
     }
     match.instruction_offset = op->args[2];
-    const int64_t lanes = value_dtype.lanes();
+    const int64_t lanes =
+        pto::PtoPhysicalLanes(value_dtype, value_dtype.lanes());
     const bool point_candidate =
         lanes == 1 || lanes == 2 || lanes == 4 || lanes == 8;
     const SeedInfo seed = ClassifyMaskSeed(op->args[3]);
@@ -868,11 +898,10 @@ private:
         seed.mask_lanes == lanes) {
       match.mode = StoreMode::kPointStores;
       match.mode_name = "point";
-      match.required_alignment = bits / 8;
+      match.required_alignment = match.elem_bytes;
     } else {
       match.mode = StoreMode::kOrdinaryMasked;
       match.mode_name = "ordinary masked";
-      match.required_alignment = kOrdinaryMaskedStoreAlignment;
     }
     return match;
   }
@@ -930,11 +959,14 @@ private:
         if (base.kind == ByteAddress::Kind::kUnknown) {
           return base;
         }
-        base.offset_bytes = analyzer_.Simplify(
-            base.offset_bytes +
-            Cast(DataType::Int(64),
-                 call->args[2] *
-                     IntImm(DataType::Int(64), dtype.value().bits() / 8)));
+        auto offset_bytes =
+            PointerOffsetInBytes(call->args[2], *dtype, &analyzer_);
+        if (!offset_bytes.has_value()) {
+          return UnknownAddress(
+              "logical FP4 descriptor offset is not provably even");
+        }
+        base.offset_bytes =
+            analyzer_.Simplify(base.offset_bytes + offset_bytes.value());
         return base;
       }
       if (call->op.same_as(builtin::address_of())) {
@@ -954,11 +986,14 @@ private:
         if (base.kind == ByteAddress::Kind::kUnknown) {
           return base;
         }
-        base.offset_bytes = analyzer_.Simplify(
-            base.offset_bytes +
-            Cast(DataType::Int(64),
-                 load->indices[0] *
-                     IntImm(DataType::Int(64), load->dtype.bits() / 8)));
+        auto offset_bytes = PointerOffsetInBytes(
+            load->indices[0], load->buffer->dtype, &analyzer_);
+        if (!offset_bytes.has_value()) {
+          return UnknownAddress(
+              "logical FP4 address_of offset is not provably even");
+        }
+        base.offset_bytes =
+            analyzer_.Simplify(base.offset_bytes + offset_bytes.value());
         return base;
       }
       if (call->op.same_as(tirx::builtin::reinterpret()) &&
@@ -1080,15 +1115,17 @@ private:
       if (!match.pointer_dtype.has_value()) {
         dtype_error = "resulting pointer element type is unavailable";
       } else {
-        const DataType ptr_dtype = match.pointer_dtype.value();
-        const int ptr_bits = ptr_dtype.bits();
+        const DataType ptr_dtype =
+            match.pointer_dtype.value().is_float4_e2m1fn()
+                ? DataType::Float4E2M1FN(2)
+                : match.pointer_dtype.value();
+        const int ptr_bits = ptr_dtype.bits() * ptr_dtype.lanes();
         if (ptr_bits < 8 || ptr_bits % 8 != 0) {
           dtype_error =
               "resulting pointer element type is not byte-addressable";
         } else {
           const PrimExpr instruction_bytes =
-              Cast(DataType::Int(64),
-                   op->args[2] * IntImm(DataType::Int(64), ptr_bits / 8));
+              PointerOffsetInBytes(op->args[2], ptr_dtype, &analyzer_).value();
           proof = Prove(address, instruction_bytes, match.required_alignment);
         }
       }

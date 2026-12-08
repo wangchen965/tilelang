@@ -1062,8 +1062,8 @@ def vcvt(source, to_dtype=None, mask=None, *, rounding=None, saturate=None, pmod
         if saturate is not None:
             raise ValueError("T.vmi.vcvt(...) does not support saturate for bfloat16 to packed FP4 conversion")
     elif str(src_dt) == "float4_e2m1fn":
-        if str(to_dtype) not in {"bfloat16", "float32"}:
-            raise TypeError("T.vmi.vcvt(...) supports packed FP4 sources only for float4_e2m1fn to bfloat16 or float32")
+        if str(to_dtype) not in {"bfloat16", "float16", "float32"}:
+            raise TypeError("T.vmi.vcvt(...) supports packed FP4 sources only for float4_e2m1fn to bfloat16, float16, or float32")
         if _lanes_of(source) % 2:
             raise ValueError("T.vmi.vcvt(...) requires an even packed FP4 logical lane count")
         # Result is vreg(logical, to_dtype). Check that width, not the

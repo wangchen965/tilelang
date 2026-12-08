@@ -9,8 +9,8 @@ operations:
 * an ordinary explicit-mask ``tl.vmi.vstore`` requires a
   provably 32-byte-aligned destination;
 * the implicit per-point writeback (``1PT_B8/B16/B32``) selected when the
-  value has 1/2/4/8 logical lanes and the store mask is a recognized
-  full-active seed with the same logical lane count requires only the stored
+  value has 1/2/4/8 physical lanes and the store mask is a recognized
+  full-active seed with the same physical lane count requires only the stored
   element's natural alignment (1/2/4 bytes).
 
 Covered here:
@@ -306,6 +306,35 @@ class TestMatcher:
 # Instruction-offset element unit and address resolution
 # ---------------------------------------------------------------------------
 class TestInstructionUnit:
+    @pytest.mark.parametrize(
+        ("dtype", "descriptor_offset"),
+        [("float4_e2m1fnx2", 31), ("float4_e2m1fn", 62)],
+        ids=["packed", "logical-view"],
+    )
+    @pytest.mark.pto
+    def test_fp4_descriptor_and_instruction_offset_use_byte_address(self, dtype, descriptor_offset):
+        root, alloc = _root()
+        value = tirx.Var("value", "float4_e2m1fnx256")
+        ptr = _access(dtype, root, descriptor_offset)
+        mask = _seed(128, active=75)
+        aligned = _func(tirx.SeqStmt([alloc, _store(value, ptr, 1, mask)]), params=[value])
+        _accept(aligned)
+
+        misaligned = _func(tirx.SeqStmt([alloc, _store(value, ptr, 2, mask)]), params=[value])
+        text = _reject(misaligned)
+        assert "byte remainder=T.int64(1)" in text
+        assert "normalized byte offset=T.int64(33)" in text
+
+    @pytest.mark.pto
+    def test_fp4_odd_logical_descriptor_offset_rejected(self):
+        root, alloc = _root()
+        value = tirx.Var("value", "float4_e2m1fnx256")
+        ptr = _access("float4_e2m1fn", root, 65)
+        mask = _seed(128, active=75)
+        odd = _func(tirx.SeqStmt([alloc, _store(value, ptr, 0, mask)]), params=[value])
+        text = _reject(odd)
+        assert "logical FP4 descriptor offset is not provably even" in text
+
     @pytest.mark.pto
     def test_cross_type_inherited_offset_counted_once(self):
         root, alloc = _root()

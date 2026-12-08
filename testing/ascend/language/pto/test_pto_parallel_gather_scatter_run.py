@@ -76,7 +76,7 @@ def _run(name, func, args, expected, device, *, auto_schedule=True, compare_bits
         actual = device_args[-1].cpu()
         assert actual.dtype == expected.dtype
         if compare_bits:
-            bits_dtype = {torch.float16: torch.int16, torch.float32: torch.int32}[expected.dtype]
+            bits_dtype = {torch.bfloat16: torch.int16, torch.float16: torch.int16, torch.float32: torch.int32}[expected.dtype]
             actual, expected = actual.view(bits_dtype), expected.view(bits_dtype)
         assert torch.equal(actual, expected), (
             f"{name}: wrong output at {torch.nonzero(actual != expected).tolist()[:10]}\n"

@@ -1633,7 +1633,7 @@ const char *PtoContinuousStoreAlignmentError(
     bool check_slot_span) {
   const DataType dtype = access.buffer->dtype;
   const int bits = dtype.bits();
-  if (dtype.is_bool() || !IsSupportedElementDType(dtype)) {
+  if (dtype.is_bool() || !IsSupportedStorageElementDType(dtype)) {
     return nullptr;
   }
 
@@ -1690,6 +1690,104 @@ const char *PtoContinuousStoreAlignmentError(
   if (!analyzer->CanProveEqual(floormod(bit_offset, kAlignmentBits), 0))
     return "continuous store start is not provably 32-byte aligned";
   return nullptr;
+}
+
+void CheckPtoFp4Access(const MemoryAccess &access, const Var &loop_var,
+                       const PtoInverseMapping &mapping,
+                       const std::vector<Buffer> &active_allocations,
+                       arith::Analyzer *analyzer,
+                       const Map<Var, int> &buffer_versions,
+                       const Map<Var, PrimExpr> &bind_env) {
+  const Buffer &buffer = access.buffer;
+  const std::string context =
+      std::string(access.is_write ? "FP4 destination" : "FP4 source") +
+      " buffer `" + std::string(buffer->name) + "`";
+  if (buffer->shape.empty()) {
+    throw PtoAnalysisError(context + " requires a contiguous row");
+  }
+  Buffer owner = FindAllocationOwner(active_allocations, buffer, context);
+  if (buffer->dtype.bits() != owner->dtype.bits()) {
+    throw PtoAnalysisError(
+        context + " requires the FP4 view and allocation owner to have "
+                  "the same element width");
+  }
+  auto versions = buffer_versions.Get(owner->data);
+  const bool versioned = versions && *versions > 1;
+  const bool leading_version =
+      versioned && owner->shape.size() > 1 &&
+      analyzer->CanProveEqual(owner->shape[0], *versions);
+  if (versioned && !leading_version) {
+    throw PtoAnalysisError(context + " cannot prove the manual version pitch");
+  }
+  // Each allocation element contains one logical FP4 per dtype lane.
+  PrimExpr logical_pitch = make_const(DataType::Int(64), owner->dtype.lanes());
+  for (size_t axis = leading_version ? 1 : 0; axis < owner->shape.size();
+       ++axis) {
+    logical_pitch = logical_pitch * WidenToInt64(owner->shape[axis]);
+  }
+  if (!analyzer->CanProveEqual(floormod(logical_pitch, 2), 0)) {
+    throw PtoAnalysisError(
+        context + " requires an even allocation size or version pitch");
+  }
+  const auto strides = PtoBufferStrides(buffer, analyzer);
+  for (size_t axis = 0; axis + 1 < strides.size(); ++axis) {
+    if (!analyzer->CanProveEqual(floormod(strides[axis], 2), 0)) {
+      throw PtoAnalysisError(context +
+                             " requires even row and version pitches");
+    }
+  }
+  PrimExpr lane_zero = SubstituteVar(mapping.index_expr, mapping.lane_var.get(),
+                                     make_zero(mapping.lane_var.dtype()));
+  PtoProofAnalyzer chunk_proof(analyzer, mapping);
+  auto offset = ResolveIndexAliases(access.original_offset, bind_env);
+  if (!offset) {
+    throw PtoAnalysisError(context + " cannot resolve the logical start");
+  }
+  PrimExpr chunk_start = chunk_proof->Simplify(
+      WidenToInt64(SubstituteVar(*offset, loop_var.get(), lane_zero)));
+  if (!chunk_proof->CanProveEqual(floormod(chunk_start, 2), 0)) {
+    std::ostringstream message;
+    message << context << " requires an even logical start, got "
+            << chunk_start;
+    throw PtoAnalysisError(message.str());
+  }
+}
+
+bool IsLinearUbLayout(const Buffer &buffer, const Layout &layout) {
+  if (buffer->shape.size() < layout->InputDim()) {
+    throw PtoAnalysisError("layout annotation on UB buffer `" +
+                           std::string(buffer->name) +
+                           "` has more input dimensions than the buffer");
+  }
+  arith::Analyzer proof;
+  const size_t leading_dims = buffer->shape.size() - layout->InputDim();
+  Array<PrimExpr> leading_shape;
+  leading_shape.reserve(leading_dims);
+  for (size_t i = 0; i < leading_dims; ++i) {
+    if (auto imm = buffer->shape[i].as<IntImm>(); imm && (*imm)->value <= 0) {
+      throw PtoAnalysisError("UB buffer `" + std::string(buffer->name) +
+                             "` has non-positive leading shape under layout "
+                             "annotation");
+    }
+    leading_shape.push_back(buffer->shape[i]);
+  }
+  Array<PrimExpr> input_shape = layout->InputShape();
+  for (size_t i = 0; i < layout->InputDim(); ++i) {
+    if (!proof.CanProveEqual(input_shape[i], buffer->shape[leading_dims + i])) {
+      return false;
+    }
+  }
+  Layout expanded =
+      leading_shape.empty() ? layout : layout->Expand(leading_shape);
+  Array<PrimExpr> indices;
+  for (size_t i = 0; i < buffer->shape.size(); ++i) {
+    Var index = expanded->InputVar(i);
+    proof.Bind(index, Range::FromMinExtent(0, buffer->shape[i]));
+    indices.push_back(index);
+  }
+  PrimExpr flat = expanded->GetLinearizedForwardIndex();
+  return proof.CanProveEqual(flat + buffer->elem_offset,
+                             buffer.OffsetOf(indices)[0]);
 }
 
 namespace {
@@ -3493,15 +3591,16 @@ bool ReadCastAttributes(const ffi::Map<ffi::String, ffi::Any> &annotations,
   return true;
 }
 
-/*! Normalize a rounding spelling to the canonical PTO token. The frontend
- * aliases are PTX-style; the canonical tokens are the ones the FP8
- * conversion policy reasons about. Returns false with *why set for
- * aliases with no PTO meaning (stochastic rounding) and for tokens no
- * conversion in this version accepts. */
+/*! Normalize a rounding spelling to the canonical PTO token.
+ * Returns false with *why set for unsupported spellings. */
 bool NormalizeCastRounding(const std::string &raw, std::string *token,
                            std::string *why) {
   if (raw == "rn") {
     *token = "R";
+    return true;
+  }
+  if (raw == "ra") {
+    *token = "A";
     return true;
   }
   if (raw == "rz") {
@@ -3657,11 +3756,10 @@ Optional<CastPlan> PlanScalarValueCast(const CastNode *cast,
   return reject(pair + ": no scalar conversion exists for this dtype pair");
 }
 
-Optional<CastPlan> PlanVectorValueCast(const CastNode *cast,
-                                       const CastAttributes &attrs,
-                                       const std::string &round_token,
-                                       const std::string &pair,
-                                       std::string *reason) {
+Optional<CastPlan>
+PlanVectorValueCast(const CastNode *cast, const CastContext &context,
+                    const CastAttributes &attrs, const std::string &round_token,
+                    const std::string &pair, std::string *reason) {
   const DataType from = cast->value.dtype();
   const DataType to = cast->dtype;
   auto reject = [&](const std::string &why) {
@@ -3676,6 +3774,34 @@ Optional<CastPlan> PlanVectorValueCast(const CastNode *cast,
       return reject(why);
     }
     return CastPlan{VectorCastPlan{}};
+  }
+  if (from.is_float4_e2m1fn() || to.is_float4_e2m1fn()) {
+    VectorCastPlan plan;
+    if (context.logical_lanes != 128 && context.logical_lanes != 256) {
+      return reject(pair + ": packed FP4 requires logical VL=128 or 256");
+    }
+    if (from.is_float4_e2m1fn() &&
+        (to.is_bfloat16() || to.is_float16() || to == DataType::Float(32))) {
+      if (attrs.has_round_key || attrs.has_sat) {
+        return reject(pair + ": widening packed FP4 is exact");
+      }
+      plan.steps.push_back(
+          {VectorCastOp::kNonIntegerConvert, from, to, "", ""});
+      return CastPlan{plan};
+    }
+    if (from.is_bfloat16() && to.is_float4_e2m1fn()) {
+      if (!attrs.sat) {
+        return reject(pair + ": packed FP4 does not support sat=False");
+      }
+      const std::string token = attrs.has_round_mode ? round_token : "R";
+      if (token == "H") {
+        return reject(pair + ": unsupported rounding mode for packed FP4");
+      }
+      plan.steps.push_back(
+          {VectorCastOp::kNonIntegerConvert, from, to, token, ""});
+      return CastPlan{plan};
+    }
+    return reject(pair + ": packed FP4 supports conversions through BF16");
   }
   const bool from_int = from.is_int() || from.is_uint();
   const bool to_int = to.is_int() || to.is_uint();
@@ -3842,7 +3968,8 @@ Optional<CastPlan> PlanValueCast(const CastNode *cast,
     if (!IsSupportedScalarDType(from) || !IsSupportedScalarDType(to)) {
       return reject(pair + " is outside the supported scalar dtype set");
     }
-  } else if (!IsSupportedElementDType(from) || !IsSupportedElementDType(to)) {
+  } else if (!IsSupportedStorageElementDType(from) ||
+             !IsSupportedStorageElementDType(to)) {
     return reject(pair + " is outside the supported element dtype set");
   }
 
@@ -3869,7 +3996,7 @@ Optional<CastPlan> PlanValueCast(const CastNode *cast,
   if (context.value_kind == CastValueKind::kScalar) {
     return PlanScalarValueCast(cast, attrs, pair, reason);
   }
-  return PlanVectorValueCast(cast, attrs, round_token, pair, reason);
+  return PlanVectorValueCast(cast, context, attrs, round_token, pair, reason);
 }
 
 std::optional<std::string> FindUnsupportedExprNode(const PrimExpr &expr) {

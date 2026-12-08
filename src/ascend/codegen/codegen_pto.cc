@@ -5047,8 +5047,8 @@ VmiVcvtTarget(const std::vector<std::pair<std::string, ObjectRef>> &kwargs) {
 // TileLang models packed FP4 in logical scalar lanes, while PTO VMI models
 // one physical byte as f4e2m1x2. Reverse conversion therefore first produces
 // bf16x2 pair carriers and then reinterprets those carriers as logical BF16
-// lanes. FP32 is the same operation followed by the ordinary BF16 widening
-// conversion. PTO's unified VMI lowering owns the Packed4 P0-P3 expansion.
+// lanes. FP16 and FP32 then use an ordinary BF16 conversion. PTO's unified
+// VMI lowering owns the Packed4 P0-P3 expansion.
 static bool IsVmiVcvtFromFp4(const CallNode *op) {
   return !op->args.empty() && op->args[0].dtype().is_vector() &&
          op->args[0].dtype().element_of().is_float4_e2m1fn();
@@ -5606,9 +5606,9 @@ void CodeGenTileLangPTO::PrintPtoVmiCall_(const CallNode *op,
 
   if (op_name == "tl.vmi.vcvt" && IsVmiVcvtFromFp4(op)) {
     const auto target = VmiVcvtTarget(kwargs);
-    ICHECK(target.has_value() &&
-           (*target == "bfloat16" || *target == "float32"))
-        << "Packed FP4 source vcvt only supports bfloat16 or float32, got "
+    ICHECK(target.has_value() && (*target == "bfloat16" ||
+                                  *target == "float16" || *target == "float32"))
+        << "Packed FP4 vcvt result must be bfloat16, float16, or float32, got "
         << (target.has_value() ? *target : "<missing>");
     const DataType source_dtype = op->args[0].dtype();
     ICHECK_EQ(source_dtype.lanes() % 2, 0)
@@ -5625,7 +5625,9 @@ void CodeGenTileLangPTO::PrintPtoVmiCall_(const CallNode *op,
     if (*target == "bfloat16") {
       os << bf16;
     } else {
-      os << "pto.vmi.vcvt(" << bf16 << ", to_dtype=pto.f32)";
+      os << "pto.vmi.vcvt(" << bf16
+         << ", to_dtype=" << (*target == "float16" ? "pto.f16" : "pto.f32")
+         << ")";
     }
     return;
   }

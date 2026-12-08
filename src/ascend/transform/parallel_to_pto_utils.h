@@ -27,6 +27,7 @@
 #include <set>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <variant>
 #include <vector>
 
@@ -227,6 +228,7 @@ struct PtoInverseMapping {
   /*! Vectorized dimension: true selects the inner (j) dim. */
   bool select_inner = true;
 
+  /*! Number of active logical lanes in the given per-row chunk. */
   PrimExpr ActiveLanes(const PrimExpr &chunk) const;
 
   /*! The original loop variable kept as a serial loop in a 2D unit. */
@@ -248,6 +250,14 @@ struct PtoInverseMapping {
  * Parallel nest (2D). Throws PtoAnalysisError when the fragment is
  * missing, has an unsupported shape, or cannot be inverted. */
 PtoInverseMapping InvertPtoLaneLayout(const For &loop);
+
+/*! Validate a packed FP4 contiguous access (even start/strides/allocation). */
+void CheckPtoFp4Access(const MemoryAccess &access, const Var &loop_var,
+                       const PtoInverseMapping &mapping,
+                       const std::vector<Buffer> &active_allocations,
+                       arith::Analyzer *analyzer,
+                       const Map<Var, int> &buffer_versions,
+                       const Map<Var, PrimExpr> &bind_env);
 
 /*! Classify one buffer access (load or store indices) against the inverse
  * mapping. \p indices are the buffer indices in the original loop body
@@ -395,6 +405,13 @@ PtoIndexedAccessPlan PlanPtoIndexedAccess(
 bool IsSupportedElementDType(DataType dtype);
 void CheckBroadcastDType(DataType dtype, const std::string &context);
 
+/*! Element dtypes that can be loaded/stored as contiguous vectors in UB,
+ * including packed FP4 (which supports pair copy and conversions, not general
+ * vector arithmetic). */
+inline bool IsSupportedStorageElementDType(DataType dtype) {
+  return IsSupportedElementDType(dtype) || dtype == DataType::Float4E2M1FN();
+}
+
 /*! Lane-1 scalar dtypes admitted to the PTO backend. PTOAS and BiSheng
  * determine which operations can execute in the selected scope. */
 bool IsSupportedScalarDType(DataType dtype);
@@ -404,6 +421,27 @@ bool IsSupportedScalarDType(DataType dtype);
  * admitting a type here means its conversion directions were validated, not
  * just that a target name exists. */
 bool IsSupportedFloat8(DataType dtype);
+
+/*! Number of logical elements packed into one physical byte/lane carrier. */
+inline int PtoLogicalPerPhysical(DataType dtype) {
+  return dtype.element_of().is_float4_e2m1fn() ? 2 : 1;
+}
+
+/*! Physical VMI lane count for a logical element dtype and logical lane count.
+ */
+inline int64_t PtoPhysicalLanes(DataType elem_dtype, int64_t logical_lanes) {
+  return logical_lanes / PtoLogicalPerPhysical(elem_dtype);
+}
+
+/*! Physical element bit-width of a VMI carrier (packed FP4 uses 8-bit pairs).
+ */
+inline int PtoPhysicalElementBits(DataType dtype) {
+  DataType elem = dtype.element_of();
+  return elem.is_float4_e2m1fn() ? 8 : elem.bits();
+}
+
+/*! Return true if a kLayoutMap entry on a UB buffer is provably linear. */
+bool IsLinearUbLayout(const Buffer &buffer, const Layout &layout);
 
 void SetPtoIndexStorage(PtoInverseMapping *mapping,
                         const Array<Buffer> &private_allocations);
