@@ -15,7 +15,8 @@
  * binding). Only trivial access predicates are admitted in units. TIR legality
  * (defined references, scope correctness) belongs to the frontend/TIR checks;
  * this pass only tracks the definitions the PTO lane/metadata classification
- * needs. Symbolic analysis environments (bind classification, serial loop
+ * needs, including symbolic dimensions of parameter buffers at function entry.
+ * Symbolic analysis environments (bind classification, serial loop
  * variables, metadata lane use) are saved and restored per statement scope
  * so the two arms of an If start from their parent environment. The first
  * error terminates compilation with a `[VerifyParallelToPTO]` diagnostic.
@@ -54,15 +55,18 @@ public:
   void Verify(const PrimFunc &f) {
     storage_.Build(f->body);
     storage_.ValidateOwnerUses(f->body);
-    // The definition environment starts at function entry with
-    // the params and the buffer data pointers. Every other definition is
-    // registered at its lexical position during the traversal below and
-    // removed when its scope exits.
+    // Shape expressions introduce free variables at function entry. The host
+    // argument binder checks whether the runtime dimensions determine them.
     for (const auto &p : f->params) {
       defs_.insert(p.get());
     }
     for (const auto &kv : f->buffer_map) {
       defs_.insert(kv.second->data.get());
+      for (const PrimExpr &dim : kv.second->shape) {
+        for (const Var &var : UndefinedVars(dim)) {
+          defs_.insert(var.get());
+        }
+      }
     }
     CollectVolatileAllocs(f->body);
     CollectRemappedUbBuffers(f->body);
