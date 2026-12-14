@@ -5383,6 +5383,9 @@ CodeGenTileLangPTO::PtoValueKind CodeGenTileLangPTO::ClassifyVmiCallResult_(
     // vload always produces one VMI data result.
     return PtoValueKind::kVmiData;
   }
+  if (op->op.same_as(tl::vmi_vtruncmod())) {
+    return PtoValueKind::kVmiData;
+  }
   if (name == "tl.vmi.pair_get") {
     ICHECK_EQ(op->args.size(), 2U) << "tl.vmi.pair_get expects (pair, index)";
     PtoValueKind pair_kind = ClassifyPtoValue_(op->args[0], context);
@@ -5525,13 +5528,16 @@ void CodeGenTileLangPTO::PrintPtoVmiCall_(const CallNode *op,
       << "Expected a tl.vmi.* call, got " << op_name;
 
   const bool divmod = op->op.same_as(tl::vmi_vfloordivmod());
-  const bool remainder = op->op.same_as(tl::vmi_vfloormod());
+  const bool trunc_mod = op->op.same_as(tl::vmi_vtruncmod());
+  const bool remainder = trunc_mod || op->op.same_as(tl::vmi_vfloormod());
   if (divmod || remainder || op->op.same_as(tl::vmi_vfloordiv())) {
     ICHECK_EQ(op->args.size(), 3U) << op_name << " expects (lhs, rhs, mask)";
     const DataType dtype = op->dtype.element_of();
-    os << (divmod ? "tl.vmi_integer_divmod(" : "tl.vmi_integer_floor(")
-       << PrintExpr_(op->args[0]) << ", " << PrintExpr_(op->args[1]) << ", "
-       << PrintExpr_(op->args[2]) << ", lanes=" << op->dtype.lanes()
+    const char *helper = divmod      ? "tl.vmi_integer_divmod("
+                         : trunc_mod ? "tl.vmi_integer_trunc("
+                                     : "tl.vmi_integer_floor(";
+    os << helper << PrintExpr_(op->args[0]) << ", " << PrintExpr_(op->args[1])
+       << ", " << PrintExpr_(op->args[2]) << ", lanes=" << op->dtype.lanes()
        << ", bits=" << dtype.bits()
        << ", signed=" << (dtype.is_int() ? "True" : "False");
     if (!divmod) {
@@ -7683,7 +7689,7 @@ void CodeGenTileLangPTO::VisitExpr_(const ModNode *op,
 
 void CodeGenTileLangPTO::VisitExpr_(const DivNode *op,
                                     std::ostream &os) { // NOLINT(*)
-  if (op->dtype.is_scalar() && op->dtype.is_int()) {
+  if (op->dtype.is_scalar() && (op->dtype.is_int() || op->dtype.is_uint())) {
     os << "pto.div(" << PrintExpr_(op->a) << ", " << PrintExpr_(op->b) << ")";
     return;
   }

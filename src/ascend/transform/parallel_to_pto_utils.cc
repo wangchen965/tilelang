@@ -2577,6 +2577,7 @@ public:
   void VisitExpr_(const SubNode *op) final { ExprVisitor::VisitExpr_(op); }
   void VisitExpr_(const MulNode *op) final { ExprVisitor::VisitExpr_(op); }
   void VisitExpr_(const DivNode *op) final { ExprVisitor::VisitExpr_(op); }
+  void VisitExpr_(const ModNode *op) final { ExprVisitor::VisitExpr_(op); }
   void VisitExpr_(const CastNode *op) final {
     // Only the converted value is a computation value. The base visitor also
     // walks PrimExpr entries of the cast annotations, which would put a
@@ -2592,13 +2593,12 @@ public:
     if (!unsupported.has_value()) {
       unsupported = std::string("unsupported expression node `") + kind +
                     "` (admits buffer loads, constants, scalars, loop "
-                    "indices, Add, Sub, Mul, Div, FloorDiv, FloorMod, "
+                    "indices, Add, Sub, Mul, Div, Mod, FloorDiv, FloorMod, "
                     "fabs/exp/log/sqrt, Cast, "
                     "Select, comparisons, Min/Max, And/Or/Not and the "
                     "bitwise mask-combine calls)";
     }
   }
-  void VisitExpr_(const ModNode *) final { MarkUnsupported("Mod"); }
   // Min/Max are admitted here — Verify runs before
   // LegalizeParallelToPTO, which rewrites them into the Select form before
   // VectorizeParallelToPTO consumes the unit.
@@ -3152,7 +3152,7 @@ LaneUse AnalyzeLaneUseImpl(const PrimExpr &expr, LaneUseContext *ctx,
   } else if (const auto *mod = expr.as<ModNode>()) {
     a = &mod->a;
     b = &mod->b;
-    known_op = metadata_mode;
+    known_op = true;
   } else if (const auto *fdiv = expr.as<FloorDivNode>()) {
     a = &fdiv->a;
     b = &fdiv->b;
@@ -3313,6 +3313,9 @@ ValueInfo AnalyzeComputeValue(const PrimExpr &expr, LaneUseContext *ctx) {
     lhs = &op->a;
     rhs = &op->b;
   } else if (const auto *op = expr.as<DivNode>()) {
+    lhs = &op->a;
+    rhs = &op->b;
+  } else if (const auto *op = expr.as<ModNode>()) {
     lhs = &op->a;
     rhs = &op->b;
   } else if (const auto *op = expr.as<FloorDivNode>()) {
@@ -3494,9 +3497,7 @@ bool IsFloatFamily(DataType dtype) {
 }
 
 bool IsSupportedVectorBinaryOp(const std::string &vmi_op, DataType dtype) {
-  // Operation-level matrix (per the VMI ISA documentation):
-  //   vmul requires i16/i32/f16/bf16/f32; vadd/vsub additionally allow i8;
-  //   vdiv admits f16/f32 only (no bf16, no integers).
+  // vmul requires i16/i32/f16/bf16/f32. vadd and vsub also allow i8.
   int bits = dtype.bits();
   const bool is_int_like = dtype.is_int() || dtype.is_uint();
   const bool is_fp_like =
@@ -3511,9 +3512,9 @@ bool IsSupportedVectorBinaryOp(const std::string &vmi_op, DataType dtype) {
   if (vmi_op == "vmax" || vmi_op == "vmin")
     return is_fp_like;
   if (vmi_op == "vdiv") {
-    return dtype.is_float() && (bits == 16 || bits == 32);
+    return (dtype.is_float() || is_int_like) && (bits == 16 || bits == 32);
   }
-  if (vmi_op == "vfloordiv" || vmi_op == "vfloormod") {
+  if (vmi_op == "vtruncmod" || vmi_op == "vfloordiv" || vmi_op == "vfloormod") {
     return IsPtoIntegerDType(dtype);
   }
   return false;

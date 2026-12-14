@@ -921,6 +921,26 @@ def test_vectorize_int_uniform_sub_folds_scalar():
     assert scalar_sub is not None, "expected the runtime-uniform sub to stay a scalar bind\n" + script
 
 
+@pytest.mark.pto
+def test_uniform_truncmod_feeds_scalar_shift():
+    @T.prim_func
+    def main(A: T.Tensor((64,), "int32"), B: T.Tensor((64,), "int32"), w: T.int32, ntiles: T.int32):
+        with T.Kernel(1):
+            src = T.alloc_shared((64,), "int32")
+            dst = T.alloc_shared((64,), "int32")
+            T.copy(A, src)
+            with T.SimdVF(lanes=64):
+                for i in T.Parallel(64):
+                    dst[i] = src[i] >> (T.truncmod(w, ntiles) & 1)
+            T.copy(dst, B)
+
+    mod, _ = _lower_capture(main)
+    (remainder,) = _collect(mod, lambda node: isinstance(node, tvm.tirx.Mod))
+    (shift,) = _vmi_calls(mod)["tl.vmi.vshrs"]
+    assert str(remainder.dtype) == "int32"
+    assert str(shift.args[1].dtype) == "int16"
+
+
 def _runtime_uniform_float_kernel(n, lanes):
     @T.prim_func
     def main(S: T.Tensor((2,), "float32"), C: T.Tensor((n,), "float32")):

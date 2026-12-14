@@ -197,6 +197,8 @@ private:
         name = "vmul";
       } else if (node.as<DivNode>()) {
         name = "vdiv";
+      } else if (node.as<ModNode>()) {
+        name = "vtruncmod";
       } else if (const auto *min_node = node.as<MinNode>()) {
         if (IsFloatFamily(min_node->dtype) ||
             IsSupportedFloat8(min_node->dtype)) {

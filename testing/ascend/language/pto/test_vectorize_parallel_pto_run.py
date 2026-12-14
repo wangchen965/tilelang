@@ -554,6 +554,26 @@ def _div_1d(n, lanes, dtype):
 
 
 @pytest.mark.pto
+def test_uniform_signed_truncmod_preserves_negative_remainder(npu):
+    @T.prim_func
+    def main(A: T.Tensor((64,), "int32"), B: T.Tensor((64,), "int32"), a: T.int32, b: T.int32):
+        with T.Kernel(1):
+            src = T.alloc_shared((64,), "int32")
+            dst = T.alloc_shared((64,), "int32")
+            T.copy(A, src)
+            with T.SimdVF(lanes=64):
+                for i in T.Parallel(64):
+                    dst[i] = src[i] + T.truncmod(a, b)
+            T.copy(dst, B)
+
+    kernel = tilelang.compile(main, target="pto", out_idx=[1])
+    values = torch.arange(64, dtype=torch.int32)
+    src = values.to(npu)
+    for a, b, remainder in [(-5, 3, -2), (5, -3, 2), (-5, -3, -2)]:
+        torch.testing.assert_close(kernel(src, a, b).cpu(), values + remainder)
+
+
+@pytest.mark.pto
 def test_div_f32_1d(npu):
     _require_npu_runtime()
     n = 256

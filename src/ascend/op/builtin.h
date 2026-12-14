@@ -182,6 +182,8 @@ TVM_DLL const Op &vmi_vadd();
 TVM_DLL const Op &vmi_vsub();
 TVM_DLL const Op &vmi_vmul();
 TVM_DLL const Op &vmi_vdiv();
+// Internal SIMD division and remainder operations expanded by PTO codegen.
+TVM_DLL const Op &vmi_vtruncmod();
 TVM_DLL const Op &vmi_vfloordiv();
 TVM_DLL const Op &vmi_vfloormod();
 TVM_DLL const Op &vmi_vfloordivmod();

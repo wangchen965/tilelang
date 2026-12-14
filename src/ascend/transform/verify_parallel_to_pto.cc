@@ -789,6 +789,9 @@ private:
       if (const auto *n = e.as<DivNode>()) {
         return BinaryOperands{"vdiv", n->dtype, n->a, n->b};
       }
+      if (const auto *n = e.as<ModNode>()) {
+        return BinaryOperands{"vtruncmod", n->dtype, n->a, n->b};
+      }
       PrimExpr rel_a;
       PrimExpr rel_b;
       if (pto::MatchRelational(e, &rel_a, &rel_b) != nullptr) {
@@ -1039,6 +1042,11 @@ private:
       }
       bool vector_op = (a == pto_analysis::LaneUse::kVarying ||
                         b == pto_analysis::LaneUse::kVarying);
+      if (std::string_view(op_name) == "vtruncmod" && !dtype.is_int() &&
+          !dtype.is_uint()) {
+        parent_->Fail("dtype", "T.truncmod requires integer operands in PTO "
+                               "T.Parallel");
+      }
       // FP8 arithmetic is rejected in both forms, and deliberately before the
       // generic matrix: the conversion matrix admits FP8 operands, so "not in
       // the VMI op matrix" alone would be an opaque reason. No implicit

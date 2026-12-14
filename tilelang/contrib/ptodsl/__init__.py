@@ -25,6 +25,7 @@ from .simd_inst import (
     vexp_1ulp_ftz_false,
     vmi_integer_divmod,
     vmi_integer_floor,
+    vmi_integer_trunc,
     vln_1ulp_ftz_false,
     vsqrt_0ulp_ftz_false,
 )
@@ -72,6 +73,7 @@ __all__ = [
     "vexp_1ulp_ftz_false",
     "vmi_integer_divmod",
     "vmi_integer_floor",
+    "vmi_integer_trunc",
     "vln_1ulp_ftz_false",
     "vsqrt_0ulp_ftz_false",
     "write_gm_bypass_dcache",

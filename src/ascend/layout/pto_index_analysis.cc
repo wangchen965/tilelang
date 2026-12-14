@@ -487,7 +487,7 @@ private:
     return false;
   }
   bool VisitExpr_(const ModNode *op) final {
-    return CheckScalarCoordinate(GetRef<PrimExpr>(op), op->a, op->b);
+    return BinaryRequiresVmi("vtruncmod", op->dtype, op->a, op->b);
   }
   bool VisitExpr_(const MinNode *op) final {
     return CheckScalarCoordinate(GetRef<PrimExpr>(op), op->a, op->b);

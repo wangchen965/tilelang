@@ -521,6 +521,10 @@ def _binary_kernel(n, lanes, dtype, op):
                 for i in T.Parallel(n):
                     if op == "sub":
                         c_ub[i] = a_ub[i] - b_ub[i]
+                    elif op == "truncmod":
+                        c_ub[i] = T.truncmod(a_ub[i], b_ub[0])
+                    elif op == "truncdiv":
+                        c_ub[i] = T.truncdiv(a_ub[i], b_ub[i])
                     else:
                         c_ub[i] = a_ub[i] / b_ub[i]
             T.copy(c_ub, C)
@@ -535,9 +539,18 @@ def test_verify_bf16_div_rejected():
 
 
 @pytest.mark.pto
-def test_verify_uint16_div_rejected():
-    with pytest.raises(Exception, match=r"vdiv on uint16.*operation matrix"):
-        _lower(_binary_kernel(128, 128, "uint16", "div"), target="pto")
+@pytest.mark.parametrize(
+    ("dtype", "op", "vmi_op"),
+    [
+        ("int8", "truncdiv", "vdiv"),
+        ("uint8", "div", "vdiv"),
+        ("int64", "truncdiv", "vdiv"),
+        ("int64", "truncmod", "vtruncmod"),
+    ],
+)
+def test_verify_unsupported_integer_vector_divmod_rejected(dtype, op, vmi_op):
+    with pytest.raises(Exception, match=rf"{vmi_op} on {dtype}.*operation matrix"):
+        _lower(_binary_kernel(64, 64, dtype, op), target="pto")
 
 
 @pytest.mark.pto

@@ -233,6 +233,23 @@ def test_candidate_checks_value_operations_before_ranking(kernel, axis):
     assert_vector_axis(captured["VerifyParallelToPTO_before"], axis)
 
 
+@pytest.mark.pto
+def test_candidate_can_vectorize_truncmod_rows():
+    @T.prim_func
+    def main(A: T.Tensor((64, 32), "int32"), B: T.Tensor((64, 32), "int32"), divisor: T.int32):
+        with T.Kernel(1):
+            src = T.alloc_shared((64, 32), "int32")
+            dst = T.alloc_shared((64, 32), "int32")
+            T.copy(A, src)
+            with T.SimdVF(lanes=64):
+                for i, j in T.Parallel(64, 32):
+                    dst[i, j] = src[i, j] + T.truncmod(i - 5, divisor)
+            T.copy(dst, B)
+
+    _, captured = lower_case("row_truncmod", main)
+    assert_vector_axis(captured["VerifyParallelToPTO_before"], 0)
+
+
 @T.prim_func
 def misaligned_continuous_store_axis(A: T.Tensor((256,), "int8"), I: T.Tensor((256,), "uint16"), C: T.Tensor((4, 264), "int32")):
     with T.Kernel(1):

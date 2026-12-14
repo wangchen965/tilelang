@@ -165,6 +165,47 @@ def test_nested_b16_gathers_verify_metadata_without_rewalking_source_indices():
     assert len(calls(converted, "tl.vmi.vload")) == 1
 
 
+def floor_divmod_kernel(dtype, divisor, lanes, operand_mode="repeated", *, extent=None, trunc=False):
+    extent = 2 * lanes if extent is None else extent
+    outputs = 1 if operand_mode == "remainder_only" else 2
+
+    @T.prim_func
+    def main(A: T.Tensor((extent,), dtype), B: T.Tensor((extent,), dtype), C: T.Tensor((outputs, extent), dtype)):
+        with T.Kernel(1):
+            x = T.alloc_shared((extent,), dtype)
+            d = T.alloc_shared((extent,), dtype)
+            y = T.alloc_shared((outputs, extent), dtype)
+            x_view = T.view(x, shape=(extent,))
+            T.copy(A, x)
+            if divisor is None:
+                T.copy(B, d)
+            with T.SimdVF(lanes=lanes):
+                for i in T.Parallel(extent):
+                    if trunc:
+                        rhs = d[i] if divisor is None else T.cast(divisor, dtype)
+                        if outputs == 2:
+                            y[0, i] = T.truncdiv(x[i], rhs)
+                        y[outputs - 1, i] = T.truncmod(x[i], rhs)
+                    elif divisor is not None:
+                        y[0, i] = x[i] // T.cast(divisor, dtype)
+                        y[1, i] = x[i] % T.cast(divisor, dtype)
+                    elif operand_mode == "remainder_only":
+                        y[0, i] = x[i] % d[i]
+                    elif operand_mode == "bound":
+                        lhs = x[i]
+                        rhs = d[i]
+                        y[0, i] = lhs // rhs
+                        y[1, i] = lhs % rhs
+                    else:
+                        y[0, i] = x[i] // d[i]
+                        if operand_mode == "overwritten":
+                            x_view[i] = x[i] + 1
+                        y[1, i] = x[i] % d[i]
+            T.copy(y, C)
+
+    return main
+
+
 def varying_floor_offset_kernel(kind, divisor):
     @T.prim_func
     def main(A: T.Tensor((256,), "float32"), I: T.Tensor((256,), "int32"), C: T.Tensor((256,), "float32")):
@@ -267,10 +308,12 @@ def chunk_division_offset(A: T.Tensor((512,), "int32"), I: T.Tensor((256,), "int
 
 
 @pytest.mark.pto
-def test_candidate_rejects_integer_division_with_a_vector_operand():
-    _, captured = lower_case("chunk_division_offset", chunk_division_offset)
-    assert_vector_axis(captured["VerifyParallelToPTO_before"], 0)
+def test_candidate_accepts_integer_division_with_a_vector_operand():
+    artifact, captured = lower_case("chunk_division_offset", chunk_division_offset)
+    assert_vector_axis(captured["VerifyParallelToPTO_before"], 1)
     converted = captured["VectorizeParallelToPTO_after"]
-    assert len(calls(converted, "tl.vmi.vscatter")) == 1
-    assert not calls(converted, "tl.vmi.vgather")
-    assert not calls(converted, "tl.vmi.vdiv")
+    assert len(calls(converted, "tl.vmi.vgather")) == 1
+    assert not calls(converted, "tl.vmi.vscatter")
+    assert len(calls(converted, "tl.vmi.vdiv")) == 1
+    assert "pto.vmi.vdiv(" in artifact.kernel_source
+    assert "tl.vmi_integer_trunc(" not in artifact.kernel_source

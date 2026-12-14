@@ -5,18 +5,26 @@ from ptodsl import pto
 
 def vmi_integer_floor(lhs, rhs, mask, *, lanes, bits, signed, remainder):
     """Emit exact integer floor division or modulo on logical VMI registers."""
-    quotient, rest = _vmi_integer_floor(
-        lhs, rhs, mask, lanes=lanes, bits=bits, signed=signed, want_quotient=not remainder, want_remainder=remainder
+    quotient, rest = _vmi_integer_division(
+        lhs, rhs, mask, lanes=lanes, bits=bits, signed=signed, floor=True, want_quotient=not remainder, want_remainder=remainder
+    )
+    return rest if remainder else quotient
+
+
+def vmi_integer_trunc(lhs, rhs, mask, *, lanes, bits, signed, remainder):
+    """Emit integer division rounded toward zero or its remainder."""
+    quotient, rest = _vmi_integer_division(
+        lhs, rhs, mask, lanes=lanes, bits=bits, signed=signed, floor=False, want_quotient=not remainder, want_remainder=remainder
     )
     return rest if remainder else quotient
 
 
 def vmi_integer_divmod(lhs, rhs, mask, *, lanes, bits, signed):
     """Emit the floor quotient and remainder from one logical VMI division."""
-    return _vmi_integer_floor(lhs, rhs, mask, lanes=lanes, bits=bits, signed=signed, want_quotient=True, want_remainder=True)
+    return _vmi_integer_division(lhs, rhs, mask, lanes=lanes, bits=bits, signed=signed, floor=True, want_quotient=True, want_remainder=True)
 
 
-def _vmi_integer_floor(lhs, rhs, mask, *, lanes, bits, signed, want_quotient, want_remainder):
+def _vmi_integer_division(lhs, rhs, mask, *, lanes, bits, signed, floor, want_quotient, want_remainder):
     vmi = pto.vmi
     work_bits = max(bits, 16)
     if work_bits == 16:
@@ -28,14 +36,15 @@ def _vmi_integer_floor(lhs, rhs, mask, *, lanes, bits, signed, want_quotient, wa
         rhs = vmi.vcvt(rhs, to_dtype=work_type)
     quotient = vmi.vdiv(lhs, rhs, mask)
     rest = None
-    if signed or want_remainder:
+    if (floor and signed) or want_remainder:
         rest = vmi.vsub(lhs, vmi.vmul(rhs, quotient, mask), mask)
+    if floor and (signed or want_remainder):
         nonzero_divisor = vmi.vcmps(rhs, 0, mask, "ne")
-    if want_remainder:
+    if floor and want_remainder:
         # The asc-devkit 950PR/950DT FloorMod sample uses -1 for a zero divisor.
         default = vmi.vbrc(work_type(-1 if signed else (1 << work_bits) - 1), size=lanes)
         rest = vmi.vsel(nonzero_divisor, rest, default)
-    if signed:
+    if floor and signed:
         sign_bit = vmi.vbrc(work_type(-(1 << (work_bits - 1))), size=lanes)
         rest_sign = vmi.vand(rest, sign_bit, mask)
         rhs_sign = vmi.vand(rhs, sign_bit, mask)
