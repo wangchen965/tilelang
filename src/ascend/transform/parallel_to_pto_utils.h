@@ -131,6 +131,10 @@ struct PtoInverseMapping {
   // Slot zero in a Parallel-owned allocation holds a separate value per lane.
   std::set<const VarNode *> private_indices;
 
+  // Enclosing T.serial shells inside the unit, in lexical order. Their
+  // bounds are facts for address proofs, never substitutions in emitted IR.
+  Array<For> serial_loops;
+
   /*! Lane variable of the enclosing SIMD_VF (analysis placeholder). */
   Var lane_var;
   /*! Chunk position variable (per-lane column index). */
@@ -222,6 +226,12 @@ const char *PtoContinuousStoreAlignmentError(
     const std::vector<Buffer> &allocations,
     const Map<Var, int> &buffer_versions, arith::Analyzer *analyzer,
     bool check_slot_span);
+
+/*! Bind serial loop ranges as proof facts without substituting single-iteration
+ * induction variables into emitted expressions. */
+void BindPtoSerialLoops(arith::Analyzer *proof,
+                        const PtoInverseMapping &mapping,
+                        WithGroup<arith::ConstraintContext> *constraints);
 
 /*! The existing allocation described by an indexed access. Resolving an owner
  * does not allocate, copy or initialize storage. */
@@ -413,6 +423,9 @@ using CastPlan = std::variant<ScalarCastPlan, VectorCastPlan>;
 // Maps a bool-valued bitwise call to its VMI mask operation.
 const char *GetPtoMaskLogicOp(const tirx::Call &call);
 
+// Validate arity and scalar-bool operand contract for a bool mask logic call.
+void CheckPtoMaskCall(const tirx::Call &call, std::string_view mask_op);
+
 // The tirx.* unary math ops with a VMI mapping (fabs/exp/log/sqrt):
 // returns the VMI op name, or nullptr for any other name.
 const char *VectorUnaryVmiOpName(const std::string &tirx_op_name);
@@ -500,6 +513,17 @@ LaneUse AnalyzeLaneUse(const PrimExpr &expr, LaneUseContext *ctx,
  * produce kUnknown. */
 LaneUse AnalyzeLaneUseMeta(const PrimExpr &expr, LaneUseContext *ctx,
                            std::string *reason);
+
+/*! Check float/FP8 relational comparison legality under the given lane-use
+ * context. Returns an empty string when admitted, or a diagnostic reason. */
+std::string CheckPtoComparison(const char *op, const PrimExpr &lhs,
+                               const PrimExpr &rhs, LaneUseContext *ctx);
+
+/*! Check float/FP8 Min/Max legality under the given lane-use context.
+ * Returns an empty string when admitted, or a diagnostic reason. */
+std::string CheckPtoFloatMinMax(const char *op, DataType dtype,
+                                const PrimExpr &lhs, const PrimExpr &rhs,
+                                LaneUseContext *ctx);
 
 /*! Decide the conversion plan for a value Cast. This is the single admission
  * point for every Cast on the vectorize path; Verify and Vectorize both pass

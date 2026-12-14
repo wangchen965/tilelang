@@ -643,24 +643,29 @@ def test_conditional_offset_destination_keeps_its_masked_store():
 
 
 @pytest.mark.pto
-def test_conditional_interleaved_destination_is_rejected():
+def test_conditional_interleaved_destination_uses_masked_scatter():
     E, lanes = 150, 128
 
     @T.prim_func
-    def main(A: T.Tensor((E,), "float32"), Y: T.Tensor((2 * E,), "float32")):
+    def main(A: T.Tensor((256,), "float32"), Y: T.Tensor((2 * E,), "float32")):
         with T.Kernel(1):
-            a = T.alloc_shared((E,), "float32")
+            a = T.alloc_shared((256,), "float32")
             y = T.alloc_shared((2 * E,), "float32")
             T.copy(A, a)
+            T.copy(Y, y)
             with T.SimdVF(lanes=lanes):
                 for i in T.Parallel(E):
                     if a[i] > 0:
                         y[2 * i] = a[i]
             T.copy(y, Y)
 
-    _, error = _lower_capture(main, expect_error=True)
-    assert error is not None, "an interleaved conditional destination must be rejected"
-    assert "continuous" in str(error) or "cannot prove" in str(error), f"expected an address diagnostic, got: {error}"
+    stages, error = _lower_capture(main)
+    assert error is None
+    mod = stages["vectorize"]
+    (scatter,) = _collect(mod, lambda node: _is_vmi_call(node, "vscatter"))
+    parent, _ = _mask_and_parts(scatter.args[-1], mod)
+    assert parent.same_as(_single_root_mask(mod, lanes))
+    _assert_no_read_back(mod, "y")
 
 
 @pytest.mark.pto
@@ -690,13 +695,78 @@ def test_2d_outer_vectorized_conditional_write_uses_a_branch_mask():
     _assert_no_read_back(stages["vectorize"], "c")
 
 
+@pytest.mark.pto
+@pytest.mark.parametrize("with_add", [False, True])
+def test_2d_if_condition_float_op_selects_vectorizable_axis(with_add):
+    M, N, lanes = 16, 128, 128
+
+    @T.prim_func
+    def main(A: T.Tensor((M, N), "float32"), B: T.Tensor((M, N), "float32"), C: T.Tensor((M, N), "float32")):
+        with T.Kernel(1):
+            a = T.alloc_shared((M, N), "float32")
+            b = T.alloc_shared((M, N), "float32")
+            c = T.alloc_shared((M, N), "float32")
+            T.copy(A, a)
+            T.copy(B, b)
+            T.copy(C, c)
+            with T.SimdVF(lanes=lanes):
+                for i, j in T.Parallel(M, N):
+                    cond = (a[i, 0] + b[i, 0] > T.float32(0.0)) if with_add else (a[i, 0] > T.float32(0.0))
+                    if cond:
+                        c[i, j] = a[i, j]
+            T.copy(c, C)
+
+    stages, error = _lower_capture(main)
+    assert error is None, f"2D layout inference must avoid runtime scalar float ops in if condition, got: {error}"
+    (scatter,) = _collect(stages["vectorize"], lambda node: _is_vmi_call(node, "vscatter"))
+    parent, _ = _mask_and_parts(scatter.args[-1], stages["vectorize"])
+    assert parent.same_as(_single_root_mask(stages["vectorize"], lanes))
+
+
+@pytest.mark.pto
+@pytest.mark.parametrize("kind", ["load_index_select", "store_index_select", "value_minmax"])
+def test_2d_index_select_and_float_minmax_select_vectorizable_axis(kind):
+    M, N, lanes = 16, 128, 128
+
+    @T.prim_func
+    def main(
+        A: T.Tensor((M, N), "float32"),
+        B: T.Tensor((M, N), "float32"),
+        I: T.Tensor((M, N), "int32"),
+        C: T.Tensor((M, N), "float32"),
+    ):
+        with T.Kernel(1):
+            a = T.alloc_shared((M, N), "float32")
+            b = T.alloc_shared((M, N), "float32")
+            idx = T.alloc_shared((M, N), "int32")
+            c = T.alloc_shared((M, N), "float32")
+            T.copy(A, a)
+            T.copy(B, b)
+            T.copy(I, idx)
+            T.copy(C, c)
+            with T.SimdVF(lanes=lanes):
+                for i, j in T.Parallel(M, N):
+                    if kind == "load_index_select":
+                        c[i, j] = a[i, T.Select(a[i, 0] > T.float32(0.0), idx[i, j], T.int32(0))]
+                    elif kind == "store_index_select":
+                        c[i, T.Select(a[i, 0] > T.float32(0.0), j, T.int32(0))] = a[i, j]
+                    else:
+                        c[i, j] = T.max(a[i, 0], b[i, 0]) + a[i, j]
+            T.copy(c, C)
+
+    stages, error = _lower_capture(main)
+    assert error is None, f"2D layout inference must avoid runtime scalar float ops in {kind}, got: {error}"
+    (scatter,) = _collect(stages["vectorize"], lambda node: _is_vmi_call(node, "vscatter"))
+    assert scatter.args[-1].same_as(_single_root_mask(stages["vectorize"], lanes))
+
+
 # ---------------------------------------------------------------------------
 # Diagnostics
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.pto
-def test_lane_uniform_store_is_rejected():
+def test_single_active_lane_can_scatter_to_a_uniform_address():
     E, lanes = 128, 128
 
     @T.prim_func
@@ -707,13 +777,16 @@ def test_lane_uniform_store_is_rejected():
             T.copy(A, a)
             with T.SimdVF(lanes=lanes):
                 for i in T.Parallel(E):
-                    if i < E // 2:
+                    if i == 7:
                         b[0] = a[i]
             T.copy(b, B)
 
-    _, error = _lower_capture(main, expect_error=True)
-    assert error is not None, "a lane-uniform store must stay rejected at this stage"
-    assert "lane-uniform" in str(error), f"expected the lane-uniform rejection, got: {error}"
+    stages, error = _lower_capture(main)
+    assert error is None
+    mod = stages["vectorize"]
+    (scatter,) = _collect(mod, lambda node: _is_vmi_call(node, "vscatter"))
+    parent, _ = _mask_and_parts(scatter.args[-1], mod)
+    assert parent.same_as(_single_root_mask(mod, lanes))
 
 
 @pytest.mark.pto

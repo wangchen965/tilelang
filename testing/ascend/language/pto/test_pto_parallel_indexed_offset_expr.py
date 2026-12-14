@@ -87,13 +87,16 @@ def test_metadata_index_reads_keep_their_own_admission_rules(source_module, kind
         return tvm.tirx.BufferStore(output, view[index[i]], [i])
 
     mod = replace_unit_body(source_module, make_body)
-    diagnostic = (
-        "access predicate that is not provably true"
-        if kind == "predicate"
-        else "requires gather.*Select true value|unsupported indexed offset node.*Select"
-    )
-    with normalize_pto_target("pto"), pytest.raises(Exception, match=diagnostic):
-        ascend_transform.VerifyParallelToPTO()(mod)
+    with normalize_pto_target("pto"):
+        if kind == "predicate":
+            with pytest.raises(Exception, match="access predicate that is not provably true"):
+                ascend_transform.VerifyParallelToPTO()(mod)
+            return
+        verified = ascend_transform.VerifyParallelToPTO()(mod)
+        converted = ascend_transform.VectorizeParallelToPTO()(verified)
+    inner, outer = calls(converted, "tl.vmi.vgather")
+    assert not inner.args[-1].same_as(outer.args[-1])
+    assert len(calls(converted, "tl.vmi.vsel")) == 1
 
 
 @T.prim_func

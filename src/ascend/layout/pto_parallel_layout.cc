@@ -75,19 +75,31 @@ public:
     /*! The definition environment at this access's program point
      * (binds in scope, mirrors the consumers' lexical rules). */
     Map<Var, PrimExpr> bind_env;
+    Array<For> serial_loops;
   };
   struct ValueOperation {
     PrimExpr expr;
     std::string op_name;
     Map<Var, PrimExpr> bind_env;
+    Array<For> serial_loops;
   };
   std::vector<Access> accesses;
   std::vector<ValueOperation> value_operations;
 
+  void VisitStmt_(const ForNode *op) final {
+    Map<Var, PrimExpr> saved = bind_env_;
+    if (op->kind == ForKind::kSerial)
+      serial_loops_.push_back(GetRef<For>(op));
+    tirx::StmtExprVisitor::VisitStmt_(op);
+    if (op->kind == ForKind::kSerial)
+      serial_loops_.pop_back();
+    bind_env_ = std::move(saved);
+  }
   void VisitStmt_(const BufferStoreNode *op) final {
     if (IsMemory(op->buffer, op->indices)) {
-      accesses.push_back(
-          {op->buffer, op->indices, /*is_write=*/true, bind_env_});
+      accesses.push_back({op->buffer, op->indices, /*is_write=*/true, bind_env_,
+                          serial_loops_});
+      CollectAddressValueOperations_(op->indices);
       VisitAddressMetadata(op->buffer, op->indices);
     }
     CollectValueOperations_(op->value);
@@ -95,8 +107,9 @@ public:
   }
   void VisitExpr_(const BufferLoadNode *op) final {
     if (IsMemory(op->buffer, op->indices)) {
-      accesses.push_back(
-          {op->buffer, op->indices, /*is_write=*/false, bind_env_});
+      accesses.push_back({op->buffer, op->indices, /*is_write=*/false,
+                          bind_env_, serial_loops_});
+      CollectAddressValueOperations_(op->indices);
       VisitAddressMetadata(op->buffer, op->indices);
     }
     tirx::StmtExprVisitor::VisitExpr_(op);
@@ -115,6 +128,17 @@ public:
     CollectValueOperations_(op->value);
     tirx::StmtExprVisitor::VisitStmt_(op);
   }
+  void VisitStmt_(const IfThenElseNode *op) final {
+    CollectValueOperations_(op->condition);
+    VisitExpr(op->condition);
+    Map<Var, PrimExpr> saved = bind_env_;
+    VisitStmt(op->then_case);
+    bind_env_ = saved;
+    if (op->else_case.defined()) {
+      VisitStmt(op->else_case.value());
+    }
+    bind_env_ = std::move(saved);
+  }
   void VisitStmt_(const AttrStmtNode *op) final {
     // Nested statement scope (mirror of the consumers' rule):
     // binds defined inside an AttrStmt body must not leak to later
@@ -125,6 +149,35 @@ public:
   }
 
 private:
+  void CollectAddressValueOperations_(const PrimExpr &address) {
+    // Mirror VerifyParallelToPTO::CheckAddressValues: Select conditions and
+    // float computations inside coordinates follow compute-value legality.
+    PreOrderVisit(address, [&](const ObjectRef &node) {
+      if (node.as<BufferLoadNode>()) {
+        return false;
+      }
+      if (auto value = node.as<PrimExpr>()) {
+        if (const auto *select = value->as<SelectNode>()) {
+          CollectValueOperations_(select->condition);
+        }
+        const auto *cast = value->as<CastNode>();
+        if (!IsFloatFamily(value->dtype()) &&
+            !(cast && IsFloatFamily(cast->value.dtype()))) {
+          return true;
+        }
+        CollectValueOperations_(*value);
+        return false;
+      }
+      return true;
+    });
+  }
+
+  void CollectAddressValueOperations_(const Array<PrimExpr> &indices) {
+    for (const PrimExpr &index : indices) {
+      CollectAddressValueOperations_(index);
+    }
+  }
+
   void CollectValueOperations_(const PrimExpr &value) {
     PreOrderVisit(value, [&](const ObjectRef &node) {
       // Index operations are checked by the address and offset analysis.
@@ -142,15 +195,32 @@ private:
         name = "vmul";
       } else if (node.as<DivNode>()) {
         name = "vdiv";
+      } else if (const auto *min_node = node.as<MinNode>()) {
+        if (IsFloatFamily(min_node->dtype) ||
+            IsSupportedFloat8(min_node->dtype)) {
+          name = "Min";
+        }
+      } else if (const auto *max_node = node.as<MaxNode>()) {
+        if (IsFloatFamily(max_node->dtype) ||
+            IsSupportedFloat8(max_node->dtype)) {
+          name = "Max";
+        }
       } else if (const auto *call = node.as<CallNode>()) {
         if (auto op = call->op.as<Op>();
             op && IsSupportedVectorUnaryOp(op.value()->name, call->dtype)) {
           name = op.value()->name;
         }
+      } else if (auto expr = node.as<PrimExpr>()) {
+        PrimExpr lhs;
+        if (const RelationalKind *rel = MatchRelational(*expr, &lhs, nullptr)) {
+          if (IsFloatFamily(lhs.dtype()) || IsSupportedFloat8(lhs.dtype())) {
+            name = rel->cmp;
+          }
+        }
       }
       if (!name.empty()) {
-        value_operations.push_back(
-            {Downcast<PrimExpr>(node), std::move(name), bind_env_});
+        value_operations.push_back({Downcast<PrimExpr>(node), std::move(name),
+                                    bind_env_, serial_loops_});
       }
       return true;
     });
@@ -161,11 +231,13 @@ private:
     // Buffer visitors see the indices but not metadata at a use site.
     // A view's address can contain another load with its own offset plan.
     for (const PrimExpr &expr : PtoAddressMetadata(buffer, indices)) {
+      CollectAddressValueOperations_(expr);
       VisitExpr(expr);
     }
   }
 
   Map<Var, PrimExpr> bind_env_;
+  Array<For> serial_loops_;
   const pto::ParallelStorageQuery &storage_;
   For root_;
 };
@@ -173,6 +245,20 @@ private:
 std::string CheckValueOperation(const PtoAccessCollector::ValueOperation &op,
                                 LaneUseContext *ctx) {
   ctx->bind_env = op.bind_env;
+  ctx->mapping.serial_loops = op.serial_loops;
+  PrimExpr lhs;
+  PrimExpr rhs;
+  if (MatchRelational(op.expr, &lhs, &rhs)) {
+    return CheckPtoComparison(op.op_name.c_str(), lhs, rhs, ctx);
+  }
+  if (const auto *min_node = op.expr.as<MinNode>()) {
+    return CheckPtoFloatMinMax("Min", min_node->dtype, min_node->a, min_node->b,
+                               ctx);
+  }
+  if (const auto *max_node = op.expr.as<MaxNode>()) {
+    return CheckPtoFloatMinMax("Max", max_node->dtype, max_node->a, max_node->b,
+                               ctx);
+  }
   const auto *cast_op = op.expr.as<CastNode>();
   const LaneUse use =
       AnalyzeLaneUse(cast_op ? cast_op->value : op.expr, ctx, nullptr);
@@ -287,14 +373,14 @@ bool ShouldVectorizeInnerAxis(const For &root, const Var &iv, const Var &jv,
     mapping.tail_lanes = selected_extent % lanes;
     mapping.index_expr = inverse;
     mapping.select_inner = select_inner;
-    auto store_proof = analyzer->Clone();
+    auto lane_use_analyzer = analyzer->Clone();
     const Var &kept_var = select_inner ? iv : jv;
-    store_proof->Bind(kept_var, Range(make_zero(kept_var.dtype()),
-                                      IntImm(kept_var.dtype(), kept_extent)));
-    store_proof->Bind(
-        q, Range(make_zero(dtype), IntImm(dtype, mapping.chunk_count)));
+    lane_use_analyzer->Bind(
+        kept_var, Range(make_zero(kept_var.dtype()),
+                        IntImm(kept_var.dtype(), kept_extent)));
     for (const auto &access : collector.accesses) {
       try {
+        mapping.serial_loops = access.serial_loops;
         MemoryAccess analysis =
             AnalyzeBufferAccess(access.buffer, access.indices, access.is_write,
                                 selected_var, mapping, access.bind_env);
@@ -334,7 +420,7 @@ bool ShouldVectorizeInnerAxis(const For &root, const Var &iv, const Var &jv,
     lane_use.mapping = mapping;
     lane_use.storage = &storage;
     lane_use.unit = root;
-    lane_use.analyzer = store_proof.get();
+    lane_use.analyzer = lane_use_analyzer.get();
     for (const Var &var : external_vars) {
       lane_use.external_defs.insert(var.get());
     }

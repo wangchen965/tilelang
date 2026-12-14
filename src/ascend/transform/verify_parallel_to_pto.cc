@@ -9,7 +9,7 @@
  * The pass checks every SIMD_VF block with T.Parallel, reduce or fill for
  * the *conversion capability* of its structured source TIR: lanes validity,
  * loop structure/ranges, lane fragment presence and invertibility,
- * per-access patterns (continuous / lane-uniform), the value-expression
+ * per-access patterns (continuous / lane-uniform / indexed), the value-expression
  * whitelist, element dtype constraints, nested If/Serial structure and
  * region-level rules (no GM access, no mixed hand-written VMI, no threadIdx
  * binding). Only trivial access predicates are admitted in units. TIR legality
@@ -26,7 +26,6 @@
  */
 
 #include <tvm/tirx/analysis.h>
-#include <tvm/tirx/builtin.h>
 #include <tvm/tirx/stmt_functor.h>
 #include <tvm/tirx/transform.h>
 
@@ -35,7 +34,6 @@
 #include <optional>
 #include <set>
 #include <sstream>
-#include <unordered_set>
 #include <vector>
 
 #include "../../transform/common/attr.h"
@@ -353,210 +351,6 @@ private:
   // ------------------------------------------------------------------
   // Unit-level checks
   // ------------------------------------------------------------------
-  // Run before the expression/statement whitelist: Legalize may add old-value
-  // reads to conditional stores, or turn branches into Select. Classify the
-  // original access at its execution position, without following a saved
-  // load's Var back to its definition and changing that execution position.
-  class ConditionalIndexedAccessVisitor : public StmtExprVisitor {
-  public:
-    ConditionalIndexedAccessVisitor(
-        VerifyParallelToPTOImpl *parent, const Var &loop_var,
-        const pto_analysis::PtoInverseMapping &mapping,
-        const std::set<const VarNode *> &external_defs,
-        const Map<Var, PrimExpr> &bind_env = {})
-        : parent_(parent), loop_var_(loop_var), mapping_(mapping),
-          external_defs_(external_defs), bind_env_(bind_env) {}
-
-    void VisitStmt_(const IfThenElseNode *op) final {
-      std::ostringstream condition;
-      condition << op->condition;
-      InContext("IfThenElse condition `" + condition.str() + "`",
-                [&] { VisitExpr(op->condition); });
-      auto visit_branch = [&](const Stmt &body, const char *branch) {
-        Map<Var, PrimExpr> saved_env = bind_env_;
-        InContext(std::string("IfThenElse ") + branch + " branch (condition `" +
-                      condition.str() + "`)",
-                  [&] { VisitStmt(body); });
-        bind_env_ = std::move(saved_env);
-      };
-      visit_branch(op->then_case, "then");
-      if (op->else_case.defined()) {
-        visit_branch(op->else_case.value(), "else");
-      }
-    }
-
-    void VisitExpr_(const SelectNode *op) final {
-      InContext("Select condition", [&] { VisitExpr(op->condition); });
-      InContext("Select true value", [&] { VisitExpr(op->true_value); });
-      InContext("Select false value", [&] { VisitExpr(op->false_value); });
-    }
-
-    void VisitExpr_(const CallNode *op) final {
-      Call call = GetRef<Call>(op);
-      if (pto_analysis::GetPtoBitOp(call) != pto_analysis::PtoBitOp::kNone ||
-          pto_analysis::GetPtoMaskLogicOp(call) ||
-          op->op.same_as(builtin::bitwise_not()) ||
-          pto_analysis::GetPtoUnaryOp(call)) {
-        StmtExprVisitor::VisitExpr_(op);
-      }
-      // Unknown calls (including unsupported conditional intrinsics) keep
-      // their existing whitelist diagnostic; do not infer their evaluation.
-    }
-
-    void VisitExpr_(const LetNode *) final {}
-
-    void VisitStmt_(const BindNode *op) final {
-      if (contexts_.empty()) {
-        VisitExpr(op->value);
-      } else {
-        InContext("Bind `" + std::string(op->var->name_hint) + "` value",
-                  [&] { VisitExpr(op->value); });
-      }
-      bind_env_.Set(op->var, op->value);
-    }
-
-    void VisitStmt_(const AttrStmtNode *op) final {
-      WithGroup<arith::ConstraintContext> assumptions;
-      pto::EnterPtoAssumption(&assumptions, parent_->analyzer_, op);
-      Map<Var, PrimExpr> saved_env = bind_env_;
-      if (auto node = op->node.try_cast<PrimExpr>()) {
-        VisitExpr(node.value());
-      }
-      StmtExprVisitor::VisitStmt_(op);
-      bind_env_ = std::move(saved_env);
-    }
-
-    void VisitStmt_(const ForNode *op) final {
-      if (op->kind != ForKind::kSerial) {
-        return;
-      }
-      VisitExpr(op->min);
-      VisitExpr(op->extent);
-      if (op->step.defined()) {
-        VisitExpr(op->step.value());
-      }
-      Map<Var, PrimExpr> saved_env = bind_env_;
-      serial_defs_.insert(op->loop_var);
-      pto_analysis::ScopedPtoLoopBounds loop_bounds(parent_->analyzer_,
-                                                    GetRef<For>(op));
-      VisitStmt(op->body);
-      serial_defs_.erase(op->loop_var);
-      bind_env_ = std::move(saved_env);
-    }
-
-    // These forms are rejected by the existing unit whitelist.
-    void VisitStmt_(const WhileNode *) final {}
-    void VisitStmt_(const SBlockNode *) final {}
-    void VisitStmt_(const SBlockRealizeNode *) final {}
-    void VisitStmt_(const AssertStmtNode *) final {}
-
-    void VisitStmt_(const BufferStoreNode *op) final {
-      VisitPredicatedAccess(op->predicate, "BufferStore", [&] {
-        // Check the original store even when there is no old-value load.
-        CheckAccess(op->buffer, op->indices, /*is_write=*/true);
-        StmtExprVisitor::VisitStmt_(op);
-      });
-    }
-
-    void VisitExpr_(const BufferLoadNode *op) final {
-      VisitPredicatedAccess(op->predicate, "BufferLoad", [&] {
-        // Nested index reads have their own access classification and may
-        // require gather even when the enclosing payload access does not.
-        StmtExprVisitor::VisitExpr_(op);
-        CheckAccess(op->buffer, op->indices, /*is_write=*/false);
-      });
-    }
-
-  private:
-    void InContext(const std::string &context,
-                   const std::function<void()> &visit) {
-      contexts_.push_back(context);
-      visit();
-      contexts_.pop_back();
-    }
-
-    void VisitPredicatedAccess(const Optional<PrimExpr> &predicate,
-                               const char *kind,
-                               const std::function<void()> &visit) {
-      if (!predicate.defined()) {
-        visit();
-        return;
-      }
-      // Leave unsupported predicates to VerifyAccess so the diagnostic names
-      // the guarded buffer before any nested gather/scatter is considered.
-      if (!is_one(analyzer_.Simplify(predicate.value()))) {
-        return;
-      }
-      const std::string context = std::string(kind) + " access predicate";
-      // Base TIR visitors skip the predicate field. Inspect its reads even
-      // if simplifying it would erase them, then check the guarded access.
-      InContext(context + " condition", [&] { VisitExpr(predicate.value()); });
-      visit();
-    }
-
-    [[noreturn]] void FailAccess(const Buffer &buffer,
-                                 const Array<PrimExpr> &indices, bool is_write,
-                                 const std::string &reason) {
-      std::ostringstream oss;
-      oss << "buffer `" << buffer->name << "` " << (is_write ? "store" : "load")
-          << " at " << BufferLoad(buffer, indices) << " " << reason << " in ";
-      for (size_t i = 0; i < contexts_.size(); ++i) {
-        if (i != 0)
-          oss << " -> ";
-        oss << contexts_[i];
-      }
-      oss << "; conditional gather/scatter is not yet supported";
-      parent_->Fail("control flow", oss.str());
-    }
-
-    void CheckAccess(const Buffer &buffer, const Array<PrimExpr> &indices,
-                     bool is_write) {
-      if (contexts_.empty() ||
-          !pto_analysis::IsOrdinaryUbScope(buffer.scope())) {
-        return;
-      }
-      for (const PrimExpr &index : indices) {
-        PostOrderVisit(index, [&](const ObjectRef &node) {
-          if (const auto *var = node.as<VarNode>();
-              var && var != loop_var_.get() &&
-              var != mapping_.inner_var.get() &&
-              var != mapping_.outer_var.get() &&
-              !bind_env_.count(GetRef<Var>(var)) &&
-              !serial_defs_.count(GetRef<Var>(var)) &&
-              !external_defs_.count(var)) {
-            FailAccess(buffer, indices, is_write,
-                       "cannot be classified reliably: variable `" +
-                           std::string(var->name_hint) +
-                           "` is not defined in this lexical scope");
-          }
-        });
-      }
-      try {
-        auto access = pto_analysis::AnalyzeBufferAccess(
-            buffer, indices, is_write, loop_var_, mapping_, bind_env_);
-        if (parent_->NeedsIndexedAccess(access, loop_var_, mapping_,
-                                        bind_env_)) {
-          FailAccess(buffer, indices, is_write,
-                     pto_analysis::AccessPatternToString(access.pattern) +
-                         " access requires " +
-                         (is_write ? "scatter" : "gather"));
-        }
-      } catch (const pto_analysis::PtoAnalysisError &err) {
-        FailAccess(buffer, indices, is_write,
-                   std::string("cannot be classified reliably: ") + err.what());
-      }
-    }
-
-    VerifyParallelToPTOImpl *parent_;
-    Var loop_var_;
-    const pto_analysis::PtoInverseMapping &mapping_;
-    const std::set<const VarNode *> &external_defs_;
-    arith::Analyzer analyzer_;
-    Map<Var, PrimExpr> bind_env_;
-    std::unordered_set<Var, ObjectPtrHash, ObjectPtrEqual> serial_defs_;
-    std::vector<std::string> contexts_;
-  };
-
   class UnitVisitor : public StmtExprVisitor {
   public:
     UnitVisitor(VerifyParallelToPTOImpl *parent, const Var &loop_var,
@@ -727,7 +521,6 @@ private:
         admit_bound(op->min, "lower bound");
         admit_bound(op->extent, "extent");
       }
-      defined_loop_vars_.insert(op->loop_var.get());
       pto_analysis::ScopedPtoLoopBounds loop_bounds(parent_->analyzer_,
                                                     GetRef<For>(op));
       // Record the range as a fact for the lane/metadata analysis that runs
@@ -737,10 +530,11 @@ private:
       Map<Var, PrimExpr> saved_env = bind_env_;
       Map<Var, Integer> saved_classified = classified_;
       classified_.Set(op->loop_var, Integer(0));
+      mapping_.serial_loops.push_back(GetRef<For>(op));
       StmtExprVisitor::VisitStmt_(op);
+      mapping_.serial_loops.pop_back();
       bind_env_ = std::move(saved_env);
       classified_ = std::move(saved_classified);
-      defined_loop_vars_.erase(op->loop_var.get());
     }
     // A conditional is admitted when its condition and both arms are
     // convertible. The condition is an ordinary compute value (whitelist,
@@ -863,12 +657,6 @@ private:
       ctx.analyzer = &analyzer_;
       ctx.bind_env = bind_env_;
       ctx.external_defs = external_defs_;
-      // An admitted serial induction variable is lane-uniform and lexically
-      // defined inside its shell, so the analysis must not treat it as an
-      // unknown variable.
-      for (const VarNode *v : defined_loop_vars_) {
-        ctx.external_defs.insert(v);
-      }
       ctx.classified = classified_;
       return ctx;
     }
@@ -1093,33 +881,11 @@ private:
 
     void CheckComparison(const char *op, const PrimExpr &lhs,
                          const PrimExpr &rhs) {
-      DataType dtype = lhs.dtype();
-      const bool is_fp8 = pto_analysis::IsSupportedFloat8(dtype);
-      if (!is_fp8 && !pto_analysis::IsFloatFamily(dtype)) {
-        return;
-      }
       auto ctx = MakeLaneUseContext();
-      std::string why;
-      auto a = pto_analysis::AnalyzeLaneUse(lhs, &ctx, &why);
-      auto b = pto_analysis::AnalyzeLaneUse(rhs, &ctx, &why);
-      if (is_fp8 && (a == pto_analysis::LaneUse::kVarying ||
-                     b == pto_analysis::LaneUse::kVarying)) {
-        std::ostringstream oss;
-        oss << op << " comparison on " << dtype
-            << " is not supported by vcmp/vcmps; convert to a supported type "
-               "explicitly";
-        parent_->Fail("dtype", oss.str());
-      }
-      if (a == pto_analysis::LaneUse::kUniform &&
-          b == pto_analysis::LaneUse::kUniform &&
-          (pto_analysis::ContainsRuntimeValue(lhs) ||
-           pto_analysis::ContainsRuntimeValue(rhs))) {
-        std::ostringstream oss;
-        oss << op << " comparison on " << dtype
-            << " has two lane-uniform operands with a runtime value; "
-               "scalar floating-point comparison inside T.Parallel is not "
-               "supported";
-        parent_->Fail("dtype", oss.str());
+      if (std::string err =
+              pto_analysis::CheckPtoComparison(op, lhs, rhs, &ctx);
+          !err.empty()) {
+        parent_->Fail("dtype", err);
       }
     }
 
@@ -1131,32 +897,11 @@ private:
             << " is not supported by the base element dtype rule";
         parent_->Fail("dtype", oss.str());
       }
-      if (!(pto_analysis::ContainsRuntimeValue(lhs) ||
-            pto_analysis::ContainsRuntimeValue(rhs))) {
-        return;
-      }
-      if (pto_analysis::IsSupportedFloat8(dtype)) {
-        std::ostringstream oss;
-        oss << op << " on " << dtype
-            << " is not supported for runtime operands; convert to a supported "
-               "type explicitly";
-        parent_->Fail("dtype", oss.str());
-      }
-      if (!pto_analysis::IsFloatFamily(dtype)) {
-        return;
-      }
       auto ctx = MakeLaneUseContext();
-      std::string why;
-      auto a = pto_analysis::AnalyzeLaneUse(lhs, &ctx, &why);
-      auto b = pto_analysis::AnalyzeLaneUse(rhs, &ctx, &why);
-      if (a == pto_analysis::LaneUse::kUniform &&
-          b == pto_analysis::LaneUse::kUniform) {
-        std::ostringstream oss;
-        oss << op << " on " << dtype
-            << " has two lane-uniform operands with a runtime value; "
-               "runtime floating-point scalar Min/Max inside T.Parallel is not "
-               "supported";
-        parent_->Fail("dtype", oss.str());
+      if (std::string err =
+              pto_analysis::CheckPtoFloatMinMax(op, dtype, lhs, rhs, &ctx);
+          !err.empty()) {
+        parent_->Fail("dtype", err);
       }
     }
 
@@ -1192,8 +937,8 @@ private:
         oss << op_name << " on " << dtype
             << " is a runtime lane-uniform float computation; it stays "
                "scalar inside SIMD_VF (no scalar float ALU by design). "
-               "Compute it outside the SimdVF region, or wait for the "
-               "gather/scatter milestone for vector write-back";
+               "Compute it outside the SimdVF region or vectorize it across "
+               "lanes";
         parent_->Fail("dtype", oss.str());
       }
     }
@@ -1251,8 +996,8 @@ private:
         oss << op_name << " on " << dtype
             << " is a runtime lane-uniform float computation; it stays "
                "scalar inside SIMD_VF (no scalar float ALU by design). "
-               "Compute it outside the SimdVF region, or wait for the "
-               "gather/scatter milestone for vector write-back";
+               "Compute it outside the SimdVF region or vectorize it across "
+               "lanes";
         parent_->Fail("dtype", oss.str());
       }
       if (!pto_analysis::IsSupportedScalarDType(dtype)) {
@@ -1322,13 +1067,21 @@ private:
     }
 
     void CheckDefinedVars(const PrimExpr &expr, bool planned_address = false) {
+      auto is_serial_loop_var = [&](const VarNode *v) {
+        for (const For &loop : mapping_.serial_loops) {
+          if (v == loop->loop_var.get()) {
+            return true;
+          }
+        }
+        return false;
+      };
       PostOrderVisit(expr, [&](const ObjectRef &node) {
         const auto *v = node.as<VarNode>();
         if (v == nullptr || v == loop_var_.get() ||
             (planned_address && (v == mapping_.chunk_var.get() ||
                                  v == mapping_.lane_var.get())) ||
             (serial_var_.defined() && v == serial_var_.get()) ||
-            external_defs_.count(v) || defined_loop_vars_.count(v) ||
+            external_defs_.count(v) || is_serial_loop_var(v) ||
             bind_env_.count(GetRef<Var>(v))) {
           return;
         }
@@ -1338,7 +1091,7 @@ private:
       });
     }
 
-    // Float computations inside an address use the same scalar/vector rules
+    // Select conditions and float computations use the same scalar/vector rules
     // as store values and Bind RHSs, including for continuous accesses. Stop
     // at loads: their indices and physical view metadata are checked when the
     // unit visitor reaches that load.
@@ -1348,6 +1101,9 @@ private:
           return false;
         }
         if (auto value = node.as<PrimExpr>()) {
+          if (const auto *select = value->as<SelectNode>()) {
+            CheckComputeValue(select->condition, "address Select condition");
+          }
           const auto *cast = value->as<CastNode>();
           if (!pto_analysis::IsFloatFamily(value->dtype()) &&
               !(cast && pto_analysis::IsFloatFamily(cast->value.dtype()))) {
@@ -1383,6 +1139,9 @@ private:
         return;
       }
       for (const PrimExpr &index : indices) {
+        // Check the original coordinates before simplification or alias
+        // resolution can erase a reference to a sibling branch's Bind.
+        CheckDefinedVars(index);
         CheckAddressValues(index);
       }
       try {
@@ -1443,9 +1202,6 @@ private:
           }
           RegionVisitor metadata_accesses(parent_, external_defs_);
           metadata_accesses(expr);
-          ConditionalIndexedAccessVisitor conditional_accesses(
-              parent_, loop_var_, mapping_, external_defs_, bind_env_);
-          conditional_accesses(expr);
           VisitExpr(expr);
         };
         for (const PrimExpr &expr :
@@ -1463,7 +1219,7 @@ private:
     const Var &loop_var_;
     /*! 2D only — the non-vectorized coordinate (uniform). */
     Var serial_var_;
-    const pto_analysis::PtoInverseMapping &mapping_;
+    pto_analysis::PtoInverseMapping mapping_;
     arith::Analyzer analyzer_;
     Map<Var, PrimExpr> bind_env_;
     // Classification recorded at each Bind definition
@@ -1474,10 +1230,6 @@ private:
     // vars, thread_extent bindings, binds, allocations) that is in scope
     // where the unit appears.
     std::set<const VarNode *> external_defs_;
-    // Induction variables of admitted serial loop shells (constant-bound
-    // T.serial inside T.Parallel). In scope only while the shell's body
-    // is being visited; classified as lane-uniform.
-    std::set<const VarNode *> defined_loop_vars_;
   };
 
   // Keep flat allocation definitions visible within the enclosing statement
@@ -1838,9 +1590,6 @@ private:
             : unit->loop_var;
     // The definition snapshot at the unit's lexical position.
     const Stmt &body_to_verify = inner != nullptr ? inner->body : unit->body;
-    ConditionalIndexedAccessVisitor conditional_accesses(this, vector_var,
-                                                         mapping, defs_);
-    conditional_accesses(body_to_verify);
     UnitVisitor unit_visitor(this, vector_var, mapping, defs_);
     unit_visitor(body_to_verify);
   }

@@ -211,6 +211,16 @@ bool IsSupportedAddressExpr(const PrimExpr &expr) {
         return;
       }
       Call call = GetRef<Call>(op);
+      if (const char *mask_op = GetPtoMaskLogicOp(call)) {
+        try {
+          CheckPtoMaskCall(call, mask_op);
+        } catch (const PtoAnalysisError &) {
+          supported = false;
+          return;
+        }
+        ExprVisitor::VisitExpr_(op);
+        return;
+      }
       if (CheckPtoValueCall(call)) {
         ExprVisitor::VisitExpr_(op);
         return;
@@ -261,7 +271,9 @@ public:
     bind_extent(mapping.chunk_var, mapping.chunk_count);
     if (auto kept = mapping.SerialVar())
       bind_extent(*kept, mapping.SerialExtent());
+    BindPtoSerialLoops(&analyzer_, mapping, &serial_bounds_);
   }
+  ~LoadedValueProof() noexcept override = default;
 
   // Compare each expression with the same saved values at lane zero.
   bool IsUniform(const PrimExpr &expr) {
@@ -341,6 +353,7 @@ private:
   const PtoInverseMapping &mapping_;
   const Map<Var, PrimExpr> &bind_env_;
   arith::Analyzer analyzer_;
+  WithGroup<arith::ConstraintContext> serial_bounds_;
   Map<Var, PrimExpr> symbols_;
   std::unordered_set<Var, ffi::ObjectPtrHash, ffi::ObjectPtrEqual> visiting_;
 };
@@ -483,9 +496,15 @@ private:
     return CheckScalarCoordinate(GetRef<PrimExpr>(op), op->a, op->b);
   }
   bool VisitExpr_(const SelectNode *op) final {
-    // The address whitelist has already excluded opaque condition calls.
-    return CheckScalarCoordinate(GetRef<PrimExpr>(op), op->true_value,
-                                 op->false_value);
+    // Verify checks the predicate as a compute value. Both alternatives
+    // still participate in the offset carrier and narrowing checks.
+    bool varying = !proof_.IsUniform(op->condition);
+    varying |= RequiresVmi(op->true_value);
+    varying |= RequiresVmi(op->false_value);
+    if (varying && !IsPtoIndexDType(op->dtype)) {
+      throw PtoAnalysisError("unsupported vector Select index dtype");
+    }
+    return varying;
   }
   bool VisitExprDefault_(const ffi::Object *op) final {
     throw PtoAnalysisError(std::string("unsupported indexed offset node ") +

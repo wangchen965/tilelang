@@ -24,14 +24,22 @@ def test_guarded_private_index_preserves_read_condition():
             with T.SimdVF(lanes=128):
                 for j in T.Parallel(128):
                     p = T.alloc_var("int32", init=0)
-                    if j + k < 128:
-                        # At k=128 all lanes are inactive and idx[128] must not be read.
-                        p = T.cast(idx[k % 256], "int32")
-                        out[j] = a[p + j]
+                    # Only a scalar guard can protect the uniform idx load.
+                    if k % 256 < 128:  # noqa: SIM102 - keep the scalar guard separate from the lane mask
+                        if j + k < 128:
+                            p = T.cast(idx[k % 256], "int32")
+                            out[j] = a[p + j]
             T.copy(out, C)
 
-    with pytest.raises(tvm.error.InternalError, match=r"\[VerifyParallelToPTO\].*buffer `a` load.*gather in IfThenElse then branch"):
+    with capture_passes() as stages:
         tilelang.lower(main, target="pto")
+    ir = stages["VectorizeParallelToPTO_after"]
+    (guard,) = nodes(ir, tirx.IfThenElse)
+    (gather,) = calls(guard.then_case, "tl.vmi.vgather")
+    (store,) = calls(guard.then_case, "tl.vmi.vstore")
+    assert gather.args[-1].same_as(store.args[-1])
+    assert binding_values(ir)[gather.args[-1]].op.name == "tl.vmi.vand"
+    assert any(load.buffer.name == "idx" for load in nodes(guard.then_case, tirx.BufferLoad))
 
 
 @pytest.mark.pto

@@ -1471,7 +1471,51 @@ void BindPtoExtent(arith::Analyzer *proof, const Var &var, int64_t extent) {
                                         IntImm(var.dtype(), extent)));
 }
 
+class PtoProofAnalyzer {
+public:
+  PtoProofAnalyzer(arith::Analyzer *analyzer, const PtoInverseMapping &mapping,
+                   const Optional<Var> &loop_var = {}, bool bind_chunk = true,
+                   bool bind_lane = false)
+      : proof_(analyzer->Clone()) {
+    if (loop_var.defined()) {
+      BindPtoExtent(proof_.get(), loop_var.value(), mapping.logical_extent);
+    }
+    if (bind_chunk) {
+      BindPtoExtent(proof_.get(), mapping.chunk_var, mapping.chunk_count);
+    }
+    if (bind_lane) {
+      BindPtoExtent(proof_.get(), mapping.lane_var, mapping.lanes);
+    }
+    if (auto serial = mapping.SerialVar()) {
+      BindPtoExtent(proof_.get(), *serial, mapping.SerialExtent());
+    }
+    BindPtoSerialLoops(proof_.get(), mapping, &serial_bounds_);
+  }
+
+  arith::Analyzer *get() { return proof_.get(); }
+  arith::Analyzer *operator->() { return proof_.get(); }
+
+private:
+  std::unique_ptr<arith::Analyzer> proof_;
+  WithGroup<arith::ConstraintContext> serial_bounds_;
+};
+
 } // namespace
+
+void BindPtoSerialLoops(arith::Analyzer *proof,
+                        const PtoInverseMapping &mapping,
+                        WithGroup<arith::ConstraintContext> *constraints) {
+  for (const For &loop : mapping.serial_loops) {
+    // Mirror ScopedPtoLoopBounds: keep single-iteration loops from replacing
+    // loop_var in emitted expressions while giving const_int_bound and provers
+    // the loop range.
+    proof->const_int_bound.Bind(loop->loop_var,
+                                Range::FromMinExtent(loop->min, loop->extent),
+                                /*allow_override=*/true);
+    constraints->Emplace(proof, loop->loop_var >= loop->min &&
+                                    loop->loop_var < loop->min + loop->extent);
+  }
+}
 
 const char *PtoContinuousStoreAlignmentError(
     const MemoryAccess &access, const Var &loop_var,
@@ -1485,10 +1529,7 @@ const char *PtoContinuousStoreAlignmentError(
     return nullptr;
   }
 
-  auto proof = analyzer->Clone();
-  BindPtoExtent(proof.get(), mapping.chunk_var, mapping.chunk_count);
-  if (auto kept = mapping.SerialVar())
-    BindPtoExtent(proof.get(), *kept, mapping.SerialExtent());
+  PtoProofAnalyzer proof(analyzer, mapping);
   analyzer = proof.get();
   auto offset = ResolveIndexAliases(access.original_offset, bind_env);
   if (!offset) {
@@ -1812,18 +1853,13 @@ TryPlanPtoOffsets(const MemoryAccess &access, const PrimExpr &offset,
                   const PrimExpr &descriptor_extent,
                   const Optional<PrimExpr> &version = {}) {
   const int offset_bits = access.buffer->dtype.bits() == 32 ? 32 : 16;
-  std::unique_ptr<arith::Analyzer> proof;
+  std::optional<PtoProofAnalyzer> proof;
   auto offset_proof = [&] {
     if (!proof) {
-      proof = analyzer->Clone();
-      BindPtoExtent(proof.get(), loop_var, mapping.logical_extent);
-      BindPtoExtent(proof.get(), mapping.chunk_var, mapping.chunk_count);
-      BindPtoExtent(proof.get(), mapping.lane_var, mapping.lanes);
-      if (auto serial = mapping.SerialVar()) {
-        BindPtoExtent(proof.get(), *serial, mapping.SerialExtent());
-      }
+      proof.emplace(analyzer, mapping, loop_var, /*bind_chunk=*/true,
+                    /*bind_lane=*/true);
     }
-    return proof.get();
+    return proof->get();
   };
   auto carrier = [&](const PrimExpr &relative, bool rebased) {
     PrimExpr native = rebased
@@ -2107,11 +2143,8 @@ PtoOffsetPlanResult TryPlanPtoVersionSlot(
   if (!is_zero(slot_shift)) {
     selected_version =
         expr_analyzer.Simplify(cast(slot_extent.dtype(), version) + slot_shift);
-    auto proof = analyzer->Clone();
-    BindPtoExtent(proof.get(), loop_var, mapping.logical_extent);
-    if (auto serial = mapping.SerialVar()) {
-      BindPtoExtent(proof.get(), *serial, mapping.SerialExtent());
-    }
+    PtoProofAnalyzer proof(analyzer, mapping, loop_var, /*bind_chunk=*/false,
+                           /*bind_lane=*/false);
     if (!proof->CanProve(selected_version >= 0) ||
         !proof->CanProve(selected_version < versions)) {
       return "indexed view selects a version outside the padded allocation";
@@ -2295,8 +2328,6 @@ static void CheckPtoBitOp(const Call &call, PtoBitOp op) {
   }
 }
 
-namespace {
-
 void CheckPtoMaskCall(const Call &call, std::string_view mask_op) {
   const std::string name = Downcast<Op>(call->op)->name;
   const size_t arity = mask_op == "vnot" ? 1U : 2U;
@@ -2310,6 +2341,8 @@ void CheckPtoMaskCall(const Call &call, std::string_view mask_op) {
     }
   }
 }
+
+namespace {
 
 // Whitelist check for *value* expressions. A
 // BufferLoad's indices belong to address analysis, not value lowering
@@ -2735,6 +2768,11 @@ LaneUse AnalyzeLaneUseImpl(const PrimExpr &expr, LaneUseContext *ctx,
       // dimension is a uniform scalar at the program point.
       return LaneUse::kUniform;
     }
+    for (const For &loop : ctx->mapping.serial_loops) {
+      if (var == loop->loop_var.get()) {
+        return LaneUse::kUniform;
+      }
+    }
     if (ctx->bind_env.count(GetRef<Var>(var))) {
       // Use the recorded classification of the bind (SSA identity).
       if (ctx->classified.count(GetRef<Var>(var))) {
@@ -3006,6 +3044,66 @@ LaneUse AnalyzeLaneUse(const PrimExpr &expr, LaneUseContext *ctx,
 LaneUse AnalyzeLaneUseMeta(const PrimExpr &expr, LaneUseContext *ctx,
                            std::string *reason) {
   return AnalyzeLaneUseImpl(expr, ctx, reason, /*metadata_mode=*/true);
+}
+
+std::string CheckPtoComparison(const char *op, const PrimExpr &lhs,
+                               const PrimExpr &rhs, LaneUseContext *ctx) {
+  const DataType dtype = lhs.dtype();
+  const bool is_fp8 = IsSupportedFloat8(dtype);
+  if (!is_fp8 && !IsFloatFamily(dtype)) {
+    return {};
+  }
+  const LaneUse a = AnalyzeLaneUse(lhs, ctx, nullptr);
+  const LaneUse b = AnalyzeLaneUse(rhs, ctx, nullptr);
+  if (a == LaneUse::kUnknown || b == LaneUse::kUnknown) {
+    return {};
+  }
+  if (is_fp8 && (a == LaneUse::kVarying || b == LaneUse::kVarying)) {
+    std::ostringstream oss;
+    oss << op << " comparison on " << dtype
+        << " is not supported by vcmp/vcmps; convert to a supported type "
+           "explicitly";
+    return oss.str();
+  }
+  if (a == LaneUse::kUniform && b == LaneUse::kUniform &&
+      (ContainsRuntimeValue(lhs) || ContainsRuntimeValue(rhs))) {
+    std::ostringstream oss;
+    oss << op << " comparison on " << dtype
+        << " has two lane-uniform operands with a runtime value; "
+           "scalar floating-point comparison inside T.Parallel is not "
+           "supported";
+    return oss.str();
+  }
+  return {};
+}
+
+std::string CheckPtoFloatMinMax(const char *op, DataType dtype,
+                                const PrimExpr &lhs, const PrimExpr &rhs,
+                                LaneUseContext *ctx) {
+  if (!(ContainsRuntimeValue(lhs) || ContainsRuntimeValue(rhs))) {
+    return {};
+  }
+  if (IsSupportedFloat8(dtype)) {
+    std::ostringstream oss;
+    oss << op << " on " << dtype
+        << " is not supported for runtime operands; convert to a supported "
+           "type explicitly";
+    return oss.str();
+  }
+  if (!IsFloatFamily(dtype)) {
+    return {};
+  }
+  const LaneUse a = AnalyzeLaneUse(lhs, ctx, nullptr);
+  const LaneUse b = AnalyzeLaneUse(rhs, ctx, nullptr);
+  if (a == LaneUse::kUniform && b == LaneUse::kUniform) {
+    std::ostringstream oss;
+    oss << op << " on " << dtype
+        << " has two lane-uniform operands with a runtime value; "
+           "runtime floating-point scalar Min/Max inside T.Parallel is not "
+           "supported";
+    return oss.str();
+  }
+  return {};
 }
 
 const char *GetPtoUnaryOp(const Call &call) {

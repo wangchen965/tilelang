@@ -35,8 +35,9 @@
  *     M_then = active & cond
  *     M_else = active & ~M_then            (only when an else arm exists)
  *
- * Continuous stores use the active mask, so an inactive lane is never
- * written. Branches do not modify the root mask, the layout or the chunk
+ * Stores and indexed loads use the active mask. A Select with indexed
+ * reads narrows the mask for its alternatives just like an If.
+ * Branches do not modify the root mask, the layout or the chunk
  * mapping; `active_mask_`, `bind_env_` and `value_map_` are saved and
  * restored per If arm and per Serial shell. The source condition is
  * converted at the original If entry, so its loads are read once and before
@@ -1668,13 +1669,37 @@ private:
            "passed Verify";
     pto_analysis::ScopedPtoLoopBounds loop_bounds(analyzer_, GetRef<For>(loop));
     Array<Stmt> inner;
+    unit_mapping_.serial_loops.push_back(GetRef<For>(loop));
     ConvertScoped(loop->body, active_mask_, &inner);
+    unit_mapping_.serial_loops.pop_back();
     // Keep the shell's step (and annotations): the step only changes the
     // sequence of values the induction variable takes, and the shell stays
     // lane-uniform either way.
     out->push_back(For(loop->loop_var, loop->min, loop->extent,
                        ForKind::kSerial, SeqStmt::Flatten(inner), std::nullopt,
                        loop->annotations, loop->step, loop->span));
+  }
+
+  std::pair<Var, Var> BranchMasks(const PrimExpr &cond, bool has_else,
+                                  Array<Stmt> *out) {
+    const Var parent = active_mask_;
+    // A lane-varying condition: intersect with the parent so a child branch can
+    // never activate a lane its parent does not execute.
+    DataType mask_ty = DataType::Bool(static_cast<int>(lanes_));
+    Var then_mask =
+        EmitBind("m_then", Call(mask_ty, VmiOp("vand"), {parent, cond}), out);
+    // Both masks are materialised before any branch write, so every store of
+    // the conditional uses a mask whose definition dominates it.
+    Var else_mask;
+    if (has_else) {
+      // ~M_then is intersected with the parent: the complement of M_then
+      // alone would also activate lanes outside the parent's region.
+      Var not_then =
+          EmitBind("m_not", Call(mask_ty, VmiOp("vnot"), {then_mask}), out);
+      else_mask = EmitBind(
+          "m_else", Call(mask_ty, VmiOp("vand"), {parent, not_then}), out);
+    }
+    return {then_mask, else_mask};
   }
 
   // Convert a conditional. The condition is converted once at the original If
@@ -1715,22 +1740,8 @@ private:
       out->push_back(IfThenElse(cond, then_body, else_body, node->span));
       return;
     }
-    // A lane-varying condition: intersect with the parent so a child branch can
-    // never activate a lane its parent does not execute.
-    DataType mask_ty = DataType::Bool(static_cast<int>(lanes_));
-    Var then_mask =
-        EmitBind("m_then", Call(mask_ty, VmiOp("vand"), {parent, cond}), out);
-    // Both masks are materialised before any branch write, so every store of
-    // the conditional uses a mask whose definition dominates it.
-    Var else_mask;
-    if (node->else_case.defined()) {
-      // ~M_then is intersected with the parent: the complement of M_then
-      // alone would also activate lanes outside the parent's region.
-      Var not_then =
-          EmitBind("m_not", Call(mask_ty, VmiOp("vnot"), {then_mask}), out);
-      else_mask = EmitBind(
-          "m_else", Call(mask_ty, VmiOp("vand"), {parent, not_then}), out);
-    }
+    auto [then_mask, else_mask] =
+        BranchMasks(cond, node->else_case.defined(), out);
     Array<Stmt> then_stmts;
     ConvertScoped(node->then_case, then_mask, &then_stmts);
     for (const auto &s : then_stmts) {
@@ -1749,6 +1760,22 @@ private:
   // ------------------------------------------------------------------
   // Expression conversion (index vars resolve through bind_env_)
   // ------------------------------------------------------------------
+  // Only indexed reads can consume a predicate. Continuous loads still
+  // require a full readable vector and uniform loads a readable scalar.
+  bool ContainsGather(const PrimExpr &expr) {
+    bool found = false;
+    PostOrderVisit(expr, [&](const ObjectRef &node) {
+      const auto *load = node.as<BufferLoadNode>();
+      if (found || !load || !pto::IsOrdinaryUbScope(load->buffer.scope()))
+        return;
+      auto access = pto::AnalyzeBufferAccess(load->buffer, load->indices,
+                                             /*is_write=*/false, loop_var_,
+                                             unit_mapping_, bind_env_);
+      found = access.pattern == pto::AccessPattern::kIndexed;
+    });
+    return found;
+  }
+
   PrimExpr ConvertExpr(const PrimExpr &expr, Array<Stmt> *pre) {
     if (const auto *load = expr.as<BufferLoadNode>()) {
       auto kind = storage_.Classify(load->buffer, current_unit_);
@@ -2057,6 +2084,31 @@ private:
       // condition becomes a lane mask, scalar arms are broadcast, and it lowers
       // to one vsel.
       PrimExpr cond = ConvertExpr(sel->condition, pre);
+      const bool true_gather = ContainsGather(sel->true_value);
+      const bool false_gather = ContainsGather(sel->false_value);
+      if (true_gather || false_gather) {
+        const Var parent = active_mask_;
+        PrimExpr mask = AsLaneMask(cond, pre);
+        auto [yes, no] = BranchMasks(mask, false_gather, pre);
+        // Only narrow arms that actually contain indexed reads so a pure
+        // non-gather sibling does not pin an unused complement mask.
+        auto convert_arm = [&](const PrimExpr &arm, const Var &arm_mask) {
+          if (arm_mask.same_as(parent)) {
+            return ConvertExpr(arm, pre);
+          }
+          available_floor_groups_.clear();
+          active_mask_ = arm_mask;
+          PrimExpr value = ConvertExpr(arm, pre);
+          available_floor_groups_.clear();
+          active_mask_ = parent;
+          return value;
+        };
+        PrimExpr tval =
+            convert_arm(sel->true_value, true_gather ? yes : parent);
+        PrimExpr fval =
+            convert_arm(sel->false_value, false_gather ? no : parent);
+        return EmitSelectValues(mask, tval, fval, pre);
+      }
       PrimExpr tval = ConvertExpr(sel->true_value, pre);
       PrimExpr fval = ConvertExpr(sel->false_value, pre);
       return EmitSelectValues(cond, tval, fval, pre);
