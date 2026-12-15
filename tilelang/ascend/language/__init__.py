@@ -72,8 +72,7 @@ from .frame import Cube, CubeFrame, SimdVF, SimdVFFrame, SimtVF, SimtVFFrame, Ve
 from . import simd as simd  # noqa: F401 (exposed as T.simd.*)
 from . import vmi as vmi  # noqa: F401 (exposed as T.vmi.*)
 
-# Scalar reciprocal sqrt is a frontend composition of common math ops.
-from .math import rsqrt  # noqa: F401
+from .math import fdiv, rsqrt  # noqa: F401
 
 # Ascend owns its debug surface: device_assert lowers through the toolkit's
 # assert() macro, print gates by the NPU execution model (no CUDA-style
@@ -130,6 +129,7 @@ _ASCEND_API_ALL = (
     "rng_init",
     "rng_rand",
     "rng_rand_float",
+    "fdiv",
     "rsqrt",
     "simd",
     "vmi",

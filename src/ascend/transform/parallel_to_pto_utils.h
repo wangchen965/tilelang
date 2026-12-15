@@ -545,6 +545,9 @@ enum class PtoBitOp {
 
 PtoBitOp GetPtoBitOp(const tirx::Call &call);
 
+/*! Validate the scalar T.fdiv contract and return the VMI precision token. */
+tirx::StringImm GetPtoFDivPrecision(const tirx::Call &call);
+
 /*! Check the operand contract of a supported value call. Returns false for
  * other calls, which may still be valid scalar address intrinsics. */
 bool CheckPtoValueCall(const tirx::Call &call);

@@ -380,21 +380,25 @@ void RegisterParallelFrame(ForFrame frame) {
   }
 }
 
-void RegisterParallelOrdinaryAllocation(tirx::Buffer buffer,
-                                        bool default_init) {
-  auto *vf = CurrentSimdVF();
-  if (!vf)
-    return;
+Optional<ForFrame> CurrentParallelFrame(const SimdVFFrameNode *vf) {
   auto builder = script::ir_builder::IRBuilder::Current();
   for (auto it = builder->frames.rbegin(); it != builder->frames.rend(); ++it) {
     if ((*it).as<SimdVFFrameNode>())
       break;
-    if (const auto *loop = (*it).as<ForFrameNode>()) {
-      if (loop->vars.empty())
-        continue;
-      Var key = loop->vars.back();
-      if (!vf->registered_parallel_vars_.count(key))
-        continue;
+    if (const auto *loop = (*it).as<ForFrameNode>();
+        loop && !loop->vars.empty() &&
+        vf->registered_parallel_vars_.count(loop->vars.back())) {
+      return GetRef<ForFrame>(loop);
+    }
+  }
+  return std::nullopt;
+}
+
+void RegisterParallelOrdinaryAllocation(tirx::Buffer buffer,
+                                        bool default_init) {
+  if (auto *vf = CurrentSimdVF()) {
+    if (auto loop = CurrentParallelFrame(vf)) {
+      Var key = loop.value()->vars.back();
       Array<Var> candidates;
       auto found = vf->private_candidates_.find(key);
       if (found != vf->private_candidates_.end())
@@ -405,9 +409,10 @@ void RegisterParallelOrdinaryAllocation(tirx::Buffer buffer,
         // Capture the declaration site before TVM hoists the allocation.
         // Wait until the frame closes to recognize declarations between
         // adjacent Parallel loops: those do not belong to the complete unit.
+        auto builder = script::ir_builder::IRBuilder::Current();
         TIRFrame site = Downcast<TIRFrame>(builder->frames.back());
         size_t pos = site->stmts.size();
-        bool direct = site.same_as(*it);
+        bool direct = site.same_as(loop.value());
         site->AddCallback([site, pos, direct, buffer]() {
           if (direct && site->stmts.size() == 1) {
             const auto *inner = site->stmts.front().as<tirx::ForNode>();
@@ -419,7 +424,6 @@ void RegisterParallelOrdinaryAllocation(tirx::Buffer buffer,
           site->stmts.insert(site->stmts.begin() + pos, zero);
         });
       }
-      return;
     }
   }
 }
@@ -583,6 +587,11 @@ VectorFrame Vector(int vector_count) {
 TVM_FFI_STATIC_INIT_BLOCK() {
   tvm::ffi::reflection::GlobalDef()
       .def("tl.RegisterParallelFrame", RegisterParallelFrame)
+      .def("tl.InSimdVFParallel",
+           [] {
+             auto *vf = CurrentSimdVF();
+             return vf && CurrentParallelFrame(vf).has_value();
+           })
       .def("tl.RegisterParallelOrdinaryAllocation",
            RegisterParallelOrdinaryAllocation);
   namespace refl = reflection;

@@ -37,6 +37,11 @@ TIR_DEFINE_TL_BUILTIN(conflict_hint)
   TVM_REGISTER_OP("tl.simd." #Name)                                            \
       .set_attr<TScriptPrinterName>("TScriptPrinterName", "tl.simd." #Name)
 
+TIR_DEFINE_TL_BUILTIN(ascend_fdiv)
+    .set_num_inputs(4)
+    .set_attr<TCallEffectKind>("TCallEffectKind",
+                               Integer(CallEffectKind::kPure));
+
 TIR_DEFINE_TL_BUILTIN(ascend_pipe_barrier)
     .set_num_inputs(1)
     .set_attr<TCallEffectKind>("TCallEffectKind",

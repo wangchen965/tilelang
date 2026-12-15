@@ -38,6 +38,7 @@
 #include <vector>
 
 #include "../../transform/common/attr.h"
+#include "../op/builtin.h"
 #include "buffer_version.h"
 #include "parallel_to_pto_utils.h"
 
@@ -946,6 +947,13 @@ private:
               reject_fp4_operands("bitwise operations", {arg.dtype()});
               check(arg);
             }
+            return;
+          }
+          if (call->op.same_as(tl::ascend_fdiv())) {
+            // CheckPtoValueCall already validated the VMI-only operation.
+            // Recurse into both operands without applying scalar Div rules.
+            check(call->args[0]);
+            check(call->args[1]);
             return;
           }
           if (pto_analysis::GetPtoUnaryOp(value_call)) {

@@ -13,6 +13,7 @@
 
 #include "../../layout/utils.h"
 #include "../../op/utils.h"
+#include "../op/builtin.h"
 #include "span_utils.h"
 
 #include <cstring>
@@ -3094,9 +3095,12 @@ LaneUse AnalyzeLaneUseImpl(const PrimExpr &expr, LaneUseContext *ctx,
     }
     PtoBitOp bit_op = GetPtoBitOp(ref);
     const char *mask_op = GetPtoMaskLogicOp(ref);
-    if (bit_op != PtoBitOp::kNone || mask_op) {
+    const bool fdiv = call->op.same_as(tl::ascend_fdiv());
+    if (bit_op != PtoBitOp::kNone || mask_op || fdiv) {
       try {
-        if (mask_op) {
+        if (fdiv) {
+          GetPtoFDivPrecision(ref);
+        } else if (mask_op) {
           CheckPtoMaskCall(ref, mask_op);
         } else {
           CheckPtoBitOp(ref, bit_op);
@@ -3107,7 +3111,9 @@ LaneUse AnalyzeLaneUseImpl(const PrimExpr &expr, LaneUseContext *ctx,
         }
         return LaneUse::kUnknown;
       }
-      LaneUse use = LaneUse::kUniform;
+      // Explicit precision requires a masked VMI division even for two
+      // uniform inputs. Its consumers must see a vector value as well.
+      LaneUse use = fdiv ? LaneUse::kVarying : LaneUse::kUniform;
       for (const PrimExpr &arg : call->args) {
         LaneUse arg_use = AnalyzeLaneUseImpl(arg, ctx, reason, metadata_mode);
         if (arg_use == LaneUse::kUnknown) {
@@ -3428,7 +3434,36 @@ const char *GetPtoUnaryOp(const Call &call) {
   return op ? VectorUnaryVmiOpName(op->name) : nullptr;
 }
 
+StringImm GetPtoFDivPrecision(const Call &call) {
+  if (call->args.size() != 4) {
+    throw PtoAnalysisError("T.fdiv expects four arguments (x, y, ulp, ftz)");
+  }
+  if ((call->dtype != DataType::Float(32) &&
+       call->dtype != DataType::Float(16)) ||
+      call->args[0].dtype() != call->dtype ||
+      call->args[1].dtype() != call->dtype) {
+    throw PtoAnalysisError(
+        "T.fdiv requires matching float16 or float32 operands and result");
+  }
+  const auto *ulp = call->args[2].as<IntImmNode>();
+  const auto *ftz = call->args[3].as<IntImmNode>();
+  if (!ulp || ulp->dtype != DataType::Int(32) ||
+      (ulp->value != 0 && ulp->value != 1) || !ftz || !ftz->dtype.is_bool()) {
+    throw PtoAnalysisError(
+        "T.fdiv requires compile-time ulp (0 or 1) and ftz (bool)");
+  }
+  if (call->dtype == DataType::Float(16) && (!ulp->value || !ftz->value)) {
+    throw PtoAnalysisError("T.fdiv on float16 requires ulp=1, ftz=True");
+  }
+  return StringImm("precision_" + std::to_string(ulp->value) + "ulp_ftz_" +
+                   (ftz->value ? "true" : "false"));
+}
+
 bool CheckPtoValueCall(const Call &call) {
+  if (call->op.same_as(tl::ascend_fdiv())) {
+    GetPtoFDivPrecision(call);
+    return true;
+  }
   PtoBitOp bit_op = GetPtoBitOp(call);
   if (bit_op != PtoBitOp::kNone) {
     CheckPtoBitOp(call, bit_op);

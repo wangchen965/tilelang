@@ -76,6 +76,7 @@
 #include <utility>
 #include <vector>
 
+#include "../op/builtin.h"
 #include "buffer_version.h"
 #include "parallel_to_pto_utils.h"
 #include "transform/common/storage_size.h"
@@ -2146,6 +2147,15 @@ private:
               return Call(expr.dtype(), call->op, {x, y});
             },
             mask_op, pre);
+      }
+      if (call->op.same_as(tl::ascend_fdiv())) {
+        auto precision = pto_analysis::GetPtoFDivPrecision(value_call);
+        PrimExpr a = ToVmiWidth(ConvertExpr(call->args[0], pre), lanes_, pre);
+        PrimExpr b = ToVmiWidth(ConvertExpr(call->args[1], pre), lanes_, pre);
+        return EmitBind("vdiv",
+                        Call(a.dtype(), VmiOp("vdiv"), {a, b, active_mask_},
+                             {{"precision", precision}}),
+                        pre);
       }
       // Unary math preserves the operand's lanes.
       auto call_op = call->op.as<Op>();
