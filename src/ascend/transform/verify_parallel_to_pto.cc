@@ -441,7 +441,7 @@ private:
       if (pto_analysis::GetPtoBitOp(call) != pto_analysis::PtoBitOp::kNone ||
           pto_analysis::GetPtoMaskLogicOp(call) ||
           call->op.same_as(tl::ascend_fdiv()) ||
-          pto_analysis::GetPtoUnaryOp(call)) {
+          pto_analysis::GetPtoUnaryOp(call) || pto::IsPtoSigmoid(op)) {
         StmtExprVisitor::VisitExpr_(op);
       }
       // Unknown calls (including unsupported conditional intrinsics) keep
@@ -1289,7 +1289,8 @@ private:
             check(call->args[1]);
             return;
           }
-          if (pto_analysis::GetPtoUnaryOp(value_call)) {
+          if (pto_analysis::GetPtoUnaryOp(value_call) ||
+              pto::IsPtoSigmoid(call)) {
             reject_fp4_operands("unary operations",
                                 {call->dtype, call->args[0].dtype()});
             check(call->args[0]);

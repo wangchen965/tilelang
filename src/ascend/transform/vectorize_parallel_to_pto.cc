@@ -569,7 +569,7 @@ private:
                     pre);
   }
 
-  PrimExpr EmitFloatOp(const pto::PtoArithmeticOp &op,
+  PrimExpr EmitFloatOp(const char *name,
                        const Array<PrimExpr> &args, Array<Stmt> *pre) {
     // An ordinary float ALU instruction cannot execute inside an A5 VF.
     // A uniform runtime value has one result; broadcast only at a wider use.
@@ -579,8 +579,37 @@ private:
     auto operands = args.Map(
         [&](const PrimExpr &arg) { return ToVmiWidth(arg, width, pre); });
     operands.push_back(width == 1 ? GetFullMask(1) : ActiveMask());
-    return EmitBind(op.name,
-                    Call(operands[0].dtype(), VmiOp(op.name), operands), pre);
+    return EmitBind(name, Call(operands[0].dtype(), VmiOp(name), operands), pre);
+  }
+
+  PrimExpr EmitSigmoid(const PrimExpr &arg, Array<Stmt> *pre) {
+    const DataType dtype = arg.dtype().element_of();
+    const DataType f32 = DataType::Float(32);
+    const int64_t width = Info(arg).logical_lanes;
+    PrimExpr input = ToVmiWidth(arg, width, pre);
+    if (dtype != f32) {
+      // FP32 avoids overflow in FP16 exp and supplies SFU ops for BF16.
+      input = EmitBind("cast",
+                       Call(VectorDType(f32, width), VmiOp("vcvt"), {input},
+                            {{"to_dtype", StringImm("float32")}}),
+                       pre);
+    }
+    PrimExpr neg = EmitFloatOp("vsub", {make_zero(f32), input}, pre);
+    PrimExpr exp = EmitFloatOp("vexp", {neg}, pre);
+    // Reuse one broadcast for both the denominator and the numerator.
+    PrimExpr one = ToVmiWidth(make_const(f32, 1), width, pre);
+    PrimExpr denom = EmitFloatOp("vadd", {one, exp}, pre);
+    PrimExpr result = EmitFloatOp("vdiv", {one, denom}, pre);
+    if (dtype == f32) {
+      return result;
+    }
+    // Saturating conversion on A5 maps NaN to zero.
+    return EmitBind("cast",
+                    Call(VectorDType(dtype, width), VmiOp("vcvt"), {result},
+                         {{"to_dtype", StringImm(TvmDtypeName(dtype))},
+                          {"rounding", StringImm("R")},
+                          {"saturate", StringImm("NOSAT")}}),
+                    pre);
   }
 
   PrimExpr ReadRegionValue(const PrimExpr &source, Array<Stmt> *pre) {
@@ -702,7 +731,7 @@ private:
       }
       if (!pto::IsFloatFamily(expr.dtype()))
         return EmitBinary(args[0], args[1], op->name, op->name, pre);
-      return EmitFloatOp(*op, args, pre);
+      return EmitFloatOp(op->name, args, pre);
     }
     return ReadRegionValue(expr, pre);
   }
@@ -2231,7 +2260,7 @@ private:
     if (auto op = pto::MatchPtoFloatOp(expr)) {
       auto args = op->operands.Map(
           [&](const PrimExpr &arg) { return ConvertExpr(arg, pre); });
-      return EmitFloatOp(*op, args, pre);
+      return EmitFloatOp(op->name, args, pre);
     }
     if (const auto *add = expr.as<AddNode>()) {
       return ConvertBinary(add->a, add->b, "vadd", pre);
@@ -2315,6 +2344,9 @@ private:
                         Call(a.dtype(), VmiOp("vdiv"), {a, b, ActiveMask()},
                              {{"precision", precision}}),
                         pre);
+      }
+      if (pto::IsPtoSigmoid(call)) {
+        return EmitSigmoid(ConvertExpr(call->args[0], pre), pre);
       }
       const char *unary = pto_analysis::GetPtoUnaryOp(value_call);
       ICHECK(unary) << "[VectorizeParallelToPTO] call without a VMI mapping: "

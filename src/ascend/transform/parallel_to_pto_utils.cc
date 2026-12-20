@@ -2869,7 +2869,7 @@ public:
       unsupported = std::string("unsupported expression node `") + kind +
                     "` (admits buffer loads, constants, scalars, loop "
                     "indices, Add, Sub, Mul, Div, Mod, FloorDiv, FloorMod, "
-                    "fabs/exp/log/sqrt, Cast, "
+                    "fabs/exp/log/sqrt/sigmoid, Cast, "
                     "Select, comparisons, Min/Max, And/Or/Not and the "
                     "bitwise mask-combine calls)";
     }
@@ -3499,7 +3499,13 @@ LaneUse AnalyzeLaneUseImpl(const PrimExpr &expr, LaneUseContext *ctx,
       }
       return use;
     }
-    if (GetPtoUnaryOp(ref)) {
+    if (GetPtoUnaryOp(ref) || IsPtoSigmoid(call)) {
+      if (call->args.size() != 1) {
+        if (reason) {
+          *reason = "unary math requires exactly one operand";
+        }
+        return LaneUse::kUnknown;
+      }
       auto use = AnalyzeLaneUseImpl(call->args[0], ctx, reason, metadata_mode);
       if (use == LaneUse::kUniform && !metadata_mode && !ctx->scalar_address &&
           IsFloatFamily(expr.dtype()))
@@ -3673,6 +3679,10 @@ ValueInfo AnalyzeComputeValue(const PrimExpr &expr, LaneUseContext *ctx) {
         width = std::max(width, AnalyzeComputeValue(arg, ctx).logical_lanes);
       return ValueInfo::Vmi(width);
     }
+    if (const auto *call = expr.as<CallNode>(); call && IsPtoSigmoid(call)) {
+      return ValueInfo::Vmi(
+          AnalyzeComputeValue(call->args[0], ctx).logical_lanes);
+    }
   }
   if (const auto *cast = expr.as<CastNode>()) {
     auto input = AnalyzeComputeValue(cast->value, ctx);
@@ -3774,6 +3784,11 @@ StringImm GetPtoFDivPrecision(const Call &call) {
                    (ftz->value ? "true" : "false"));
 }
 
+bool IsPtoSigmoid(const CallNode *call) {
+  static const Op sigmoid = Op::Get("tirx.sigmoid");
+  return call->op.same_as(sigmoid);
+}
+
 bool CheckPtoValueCall(const Call &call) {
   if (call->op.same_as(tl::ascend_fdiv())) {
     GetPtoFDivPrecision(call);
@@ -3784,7 +3799,7 @@ bool CheckPtoValueCall(const Call &call) {
     CheckPtoBitOp(call, bit_op);
     return true;
   }
-  if (!GetPtoUnaryOp(call)) {
+  if (!GetPtoUnaryOp(call) && !IsPtoSigmoid(call.get())) {
     return false;
   }
   const std::string name = Downcast<Op>(call->op)->name;
@@ -3802,6 +3817,10 @@ bool CheckPtoValueCall(const Call &call) {
 }
 
 bool IsSupportedVectorUnaryOp(const std::string &tirx_op, DataType dtype) {
+  if (tirx_op == "tirx.sigmoid") {
+    return dtype == DataType::Float(32) || dtype == DataType::Float(16) ||
+           dtype == DataType::BFloat(16);
+  }
   // Per the VMI ISA documentation: vabs admits f16/bf16/f32 (the vabs
   // instruction also takes si8/si16/si32, but the frontend abs() lowers
   // integers to Select and returns unsigned inputs unchanged, so integer
