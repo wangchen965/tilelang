@@ -3,7 +3,7 @@
 import pytest
 
 import tilelang.ascend.language as T
-from test_pto_parallel_gather_scatter import UINT16_RANGE_WARNING, assert_uint16_offset_cast, calls, lower_case, tvm
+from test_pto_parallel_gather_scatter import assert_uint16_offset_cast, calls, lower_case, tvm
 
 
 def index_view_stride_kernel(kind="constant", storage_dtype="int32"):
@@ -138,12 +138,11 @@ def test_indexed_payload_view_retains_lane_varying_stride(kind):
 @pytest.mark.pto
 @pytest.mark.parametrize("kind", ["gather", "scatter"])
 @pytest.mark.parametrize("owner_size,index_stride", [(70000, 1), (512, 0)], ids=["varying_index", "unproven_base"])
-def test_b16_rebase_cannot_remove_lane_varying_payload_stride(kind, owner_size, index_stride, capfd):
+def test_b16_rebase_cannot_remove_lane_varying_payload_stride(kind, owner_size, index_stride):
     # With idx[0], a split would need a scalar base inside the 512-element
     # owner. Keep the complete 2*i + idx[0] when that cannot be established.
     kernel = payload_view_stride_kernel(kind, "float16", owner_size, index_stride=index_stride)
     _, captured = lower_case(f"b16_payload_stride_{kind}_{index_stride}", kernel)
-    assert UINT16_RANGE_WARNING in capfd.readouterr().err
     mod = captured["VectorizeParallelToPTO_after"]
     assert_uint16_offset_cast(mod, kind)
     for op in ("vci", "vmul", "vadd"):

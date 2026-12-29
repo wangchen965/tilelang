@@ -300,9 +300,17 @@ def vectorized(func):
 
 @pytest.mark.pto
 @pytest.mark.parametrize("kind,index_mode", [("gather", "inline"), ("gather", "bound_cast"), ("scatter", "inline")])
-def test_b16_native_index_rejects_potentially_wrapping_vector_cast(kind, index_mode):
-    with pytest.raises(Exception, match="B16 indexed access cannot prove the input of a vector int32-to-int16 cast fits in int16"):
-        vectorized(signed_b16_index_kernel(kind, index_mode))
+def test_b16_index_preserves_explicit_signed_cast_before_mask(kind, index_mode):
+    mod = vectorized(signed_b16_index_kernel(kind, index_mode))
+    (access,) = calls(mod, f"tl.vmi.v{kind}")
+    bindings = binding_values(mod)
+    mask = bindings[access.args[-2]]
+    assert mask.op.name == "tl.vmi.vand"
+    cast = bindings[mask.args[0]]
+    if index_mode == "bound_cast":
+        cast = bindings[cast]
+    assert cast.op.name == "tl.vmi.vcvt" and str(cast.dtype) == "int16x128"
+    assert str(cast.args[0].dtype) == "int32x128"
 
 
 @pytest.mark.pto

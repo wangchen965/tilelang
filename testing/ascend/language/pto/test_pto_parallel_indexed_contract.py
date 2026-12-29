@@ -160,7 +160,7 @@ def test_scatter_may_write_does_not_kill_live_owner_elements():
 
 @pytest.mark.pto
 @pytest.mark.parametrize("kind", ["gather", "scatter"])
-def test_b16_window_span_overflow_does_not_prove_uint16_range(kind, capfd):
+def test_b16_wide_stride_converts_after_address_arithmetic(kind):
     source_size = 70000 if kind == "gather" else 128
     output_size = 128 if kind == "gather" else 70000
 
@@ -183,8 +183,9 @@ def test_b16_window_span_overflow_does_not_prove_uint16_range(kind, capfd):
                         y_view[idx[i]] = x[i]
             T.copy(y, C)
 
-    # The physical window is 2**32 + 1. Wrapping the span to 1 would
-    # incorrectly suppress the warning for element 65536 (idx=1).
+    # Compile only. The stride itself exceeds the uint16 offset range.
     _, captured = gs.lower_case(f"overflow_window_{kind}", main)
-    assert gs.UINT16_RANGE_WARNING in capfd.readouterr().err
-    gs.assert_uint16_offset_cast(captured["VectorizeParallelToPTO_after"], kind)
+    mod = captured["VectorizeParallelToPTO_after"]
+    gs.assert_uint16_offset_cast(mod, kind)
+    (conversion,) = gs.calls(mod, "tl.vmi.vcvt")
+    assert gs.binding_values(mod)[conversion.args[0]].op.name == "tl.vmi.vmul"

@@ -93,11 +93,8 @@ bool IsPtoScalarCoordinate(const PrimExpr &expr, const Var &vector_var,
  * re-read a saved index value. */
 bool IsPtoLaneUniform(const PrimExpr &expr, const ValueContext &ctx);
 
-/*! Check that the planned offset has a supported scalar/VMI expression
- * lowering under the selected lane mapping. Return inputs of its vector
- * int32-to-int16 casts for the B16 range check. */
-Array<PrimExpr> CheckPtoIndexedOffsetExpr(const PrimExpr &offset,
-                                          const ValueContext &ctx);
+/*! Check that the planned offset has a supported scalar/VMI lowering. */
+void CheckPtoIndexedOffsetExpr(const PrimExpr &offset, const ValueContext &ctx);
 
 /*! Analyze one access under a canonical inverse lane mapping. Loaded values
  * receive analysis-only symbols whose lane dependence follows their defining

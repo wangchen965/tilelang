@@ -404,7 +404,10 @@ def test_single_store_uses_saved_scalar_bits(bind_index):
     ops, values = lower_ops(main)
     assert "tl.vmi.vinterpret_cast" not in ops
     (scatter,) = ops["tl.vmi.vscatter"]
-    offset = values[scatter.args[3]].args[0]
+    assert int(scatter.args[2]) == 0
+    broadcast = values[scatter.args[3]]
+    assert broadcast.op.name == "tl.vmi.vbrc"
+    offset = broadcast.args[0]
     if bind_index:
         offset = values[offset]
     assert offset.op.name == "tirx.bitwise_and"

@@ -468,12 +468,11 @@ public:
       : ctx_(ctx), mapping_(ctx.mapping), bind_env_(ctx.bind_env),
         proof_(proof) {}
 
-  Array<PrimExpr> Check(const PrimExpr &expr) {
+  void Check(const PrimExpr &expr) {
     // A complete scalar coordinate is remapped directly. A vector offset
     // must also pass the same computation checks as its eventual emission.
     if (RequiresVmi(expr))
       AnalyzeValue(expr, ctx_);
-    return std::move(signed_narrowing_inputs_);
   }
 
 private:
@@ -545,10 +544,6 @@ private:
       throw PtoAnalysisError(
           "indexed offset Cast has no supported conversion: " + why);
     }
-    if (requires_vmi && op->value.dtype() == DataType::Int(32) &&
-        op->dtype == DataType::Int(16)) {
-      signed_narrowing_inputs_.push_back(op->value);
-    }
     return requires_vmi;
   }
 
@@ -575,7 +570,7 @@ private:
   bool VisitExpr_(const FloatImmNode *) final { return false; }
 
   bool OperandsRequireVmi(const PrimExpr &lhs, const PrimExpr &rhs) {
-    // Visit both sides to collect any signed narrowing casts.
+    // Validate both operands even when the first one already needs VMI.
     bool requires_vmi = RequiresVmi(lhs);
     requires_vmi |= RequiresVmi(rhs);
     return requires_vmi;
@@ -623,7 +618,7 @@ private:
   }
   bool VisitExpr_(const SelectNode *op) final {
     // The condition is a compute value, checked by AnalyzeValue. Only the
-    // arms contribute integer offsets (including any narrowing casts).
+    // arms contribute integer offsets.
     if (!IsPtoIndexDType(op->dtype))
       throw PtoAnalysisError(
           "indexed Select requires an 8-, 16- or 32-bit integer result");
@@ -640,7 +635,6 @@ private:
   const PtoInverseMapping &mapping_;
   const Map<Var, PrimExpr> &bind_env_;
   LoadedValueProof &proof_;
-  Array<PrimExpr> signed_narrowing_inputs_;
   Map<Var, bool> bind_requires_vmi_;
   std::unordered_set<Var, ffi::ObjectPtrHash, ffi::ObjectPtrEqual> visiting_;
 };
@@ -651,11 +645,11 @@ bool IsPtoLaneUniform(const PrimExpr &expr, const ValueContext &ctx) {
   return LoadedValueProof(ctx).IsUniform(expr);
 }
 
-Array<PrimExpr> CheckPtoIndexedOffsetExpr(const PrimExpr &offset,
-                                          const ValueContext &ctx) {
+void CheckPtoIndexedOffsetExpr(const PrimExpr &offset,
+                               const ValueContext &ctx) {
   LoadedValueProof proof(ctx);
   IndexedExprCheck checker(ctx, proof);
-  return checker.Check(offset);
+  checker.Check(offset);
 }
 
 MemoryAccess AnalyzePtoAddress(const Buffer &buffer,

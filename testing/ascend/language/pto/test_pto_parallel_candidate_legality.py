@@ -4,7 +4,6 @@ import pytest
 
 from test_pto_parallel_gather_scatter import (
     T,
-    UINT16_RANGE_WARNING,
     ascend_transform,
     assert_vector_axis,
     binding_values,
@@ -156,10 +155,9 @@ def test_candidate_rejects_unsupported_indexed_operation_before_ranking(kernel, 
     "kernel,axis,gathers,scatters",
     [(b16_row_gather, 0, 1, 1), (nested_gather_in_view_origin, 1, 2, 0), (mixed_width_view_gather, 1, 1, 0)],
 )
-def test_candidate_cost_ignores_unproven_uint16_range(kernel, axis, gathers, scatters, capfd):
+def test_candidate_cost_ignores_implicit_offset_narrowing(kernel, axis, gathers, scatters):
     _, captured = lower_case(kernel.attrs["global_symbol"], kernel)
     assert_vector_axis(captured["VerifyParallelToPTO_before"], axis)
-    assert capfd.readouterr().err.count(UINT16_RANGE_WARNING) == 1
     converted = captured["VectorizeParallelToPTO_after"]
     assert len(calls(converted, "tl.vmi.vgather")) == gathers
     assert len(calls(converted, "tl.vmi.vscatter")) == scatters
@@ -172,10 +170,14 @@ def test_candidate_prefers_inner_axis_with_b16_view_gather():
     assert_vector_axis(captured["VerifyParallelToPTO_before"], 1)
     converted = captured["VectorizeParallelToPTO_after"]
     (gather,) = calls(converted, "tl.vmi.vgather")
-    assert int(gather.args[1]) == 32
+    assert int(gather.args[1]) == 0
     assert str(gather.args[2].dtype) == "uint16x128"
     assert not calls(converted, "tl.vmi.vscatter")
-    assert not calls(converted, "tl.vmi.vcvt")
+    bindings = binding_values(converted)
+    cast = bindings[gather.args[2]]
+    assert cast.op.name == "tl.vmi.vcvt"
+    add = bindings[cast.args[0]]
+    assert add.op.name == "tl.vmi.vadd" and int(bindings[add.args[1]].args[0]) == 32
 
 
 @T.prim_func
@@ -504,8 +506,15 @@ def test_masked_b16_scatter_uses_inner_serial_bounds(dependent):
     offset, mask = scatter.args[-2:]
     assert str(offset.dtype) == "uint16x128"
     assert binding_values(mod)[mask].op.name == "tl.vmi.vand"
-    assert any(loop.loop_var.same_as(var) for op in calls(mod, "tl.vmi.vbrc") for var in nodes(op, tvm.tirx.Var))
-    assert all(op.args[-1].same_as(mask) for op in calls(mod, "tl.vmi.vadd") + calls(mod, "tl.vmi.vmul"))
+    (row,) = [it.loop_var for it in nodes(mod, tvm.tirx.For) if it.loop_var.name == "i"]
+    assert int(scatter.args[2]) == 0
+    bindings = binding_values(mod)
+    row_add, serial_add = calls(mod, "tl.vmi.vadd")
+    assert tvm.arith.Analyzer().can_prove_equal(bindings[row_add.args[0]].args[0], row * 512)
+    assert bindings[serial_add.args[1]].args[0].same_as(loop.loop_var)
+    assert row_add.args[-1].same_as(mask) and serial_add.args[-1].same_as(mask)
+    (mul,) = calls(mod, "tl.vmi.vmul")
+    assert mul.args[-1].same_as(mask)
 
 
 @pytest.mark.pto
@@ -687,7 +696,7 @@ def test_view_metadata_reads_slot_before_overwrite(field):
 
 
 @T.prim_func
-def b16_unproven_axes(A: T.Tensor((256,), "float16"), I: T.Tensor((128, 128), "int32"), C: T.Tensor((128, 128), "float16")):
+def b16_loaded_index_axes(A: T.Tensor((256,), "float16"), I: T.Tensor((128, 128), "int32"), C: T.Tensor((128, 128), "float16")):
     with T.Kernel(1):
         x = T.alloc_shared((256,), "float16")
         idx = T.alloc_shared((128, 128), "int32")
@@ -701,10 +710,9 @@ def b16_unproven_axes(A: T.Tensor((256,), "float16"), I: T.Tensor((128, 128), "i
 
 
 @pytest.mark.pto
-def test_unproven_candidates_warn_only_for_the_selected_axis(capfd):
-    _, captured = lower_case("b16_unproven_axes", b16_unproven_axes)
+def test_b16_loaded_index_prefers_inner_axis():
+    _, captured = lower_case("b16_loaded_index_axes", b16_loaded_index_axes)
     assert_vector_axis(captured["VerifyParallelToPTO_before"], 1)
-    assert capfd.readouterr().err.count(UINT16_RANGE_WARNING) == 1
 
 
 @T.prim_func

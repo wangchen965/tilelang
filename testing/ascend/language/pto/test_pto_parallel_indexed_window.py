@@ -1,8 +1,9 @@
-"""B16 windows within allocations larger than ui16 offsets."""
+"""B8/B16 windows within allocations larger than uint16 offsets."""
 
 import pytest
 
-from test_pto_parallel_gather_scatter import UINT16_RANGE_WARNING, T, assert_uint16_offset_cast, assert_vector_axis, calls, lower_case, tvm
+from test_pto_parallel_gather_scatter import T, assert_uint16_offset_cast, assert_vector_axis, calls, lower_case, tvm
+from testing.ascend._ir import nodes
 
 
 def outer_range_window_kernel(flat=False):
@@ -38,6 +39,44 @@ def test_b16_window_with_block_dependent_base(flat):
     assert "35000" in str(gather.args[1])
 
 
+def scalar_terms_kernel(mode):
+    @T.prim_func
+    def main(A: T.Tensor((70000,), "float16"), I: T.Tensor((128,), "uint16"), C: T.Tensor((2, 128), "float16")):
+        with T.Kernel(1):
+            x = T.alloc_shared((70000,), "float16")
+            idx = T.alloc_shared((128,), "uint16")
+            y = T.alloc_shared((2, 128), "float16")
+            T.copy(A, x)
+            T.copy(I, idx)
+            with T.SimdVF(lanes=128):
+                for group in T.serial(2):
+                    for i in T.Parallel(128):
+                        offset = idx[i]
+                        if mode == "interleaved":
+                            y[group, i] = x[group * 256 + T.cast(offset, "int32") + 66000]
+                        else:
+                            y[group, i] = x[66256 + T.cast(offset, "int32") - group * 256]
+            T.copy(y, C)
+
+    return main
+
+
+@pytest.mark.pto
+@pytest.mark.parametrize("mode", ["interleaved", "subtract"])
+def test_b16_collects_scalar_terms_around_saved_offset(mode):
+    _, captured = lower_case(f"scalar_terms_{mode}", scalar_terms_kernel(mode))
+    mod = captured["VectorizeParallelToPTO_after"]
+    (gather,) = calls(mod, "tl.vmi.vgather")
+    base, offsets = gather.args[1:3]
+    (group,) = nodes(base, tvm.tirx.Var)
+    for value in (0, 1):
+        d = tvm.tirx.stmt_functor.substitute(base, {group: value})
+        expected = 66256 - 256 * value if mode == "subtract" else 66000 + 256 * value
+        assert int(tvm.arith.Analyzer().simplify(d)) == expected
+    assert str(offsets.dtype) == "uint16x128"
+    assert not any(calls(mod, "tl.vmi." + op) for op in ("vadd", "vsub", "vcvt"))
+
+
 def alternate_axis_window_kernel(kind="gather", active_rows=128):
     source_shape = (128, 600) if kind == "gather" else (2, 128)
     output_shape = (2, 128) if kind == "gather" else (128, 600)
@@ -67,7 +106,9 @@ def test_b16_affine_offsets_keep_cheaper_axis_despite_wide_window(kind, capfd):
     # Along j the full physical window exceeds uint16. A proven offset
     # along i must not change the cost ranking.
     _, captured = lower_case(f"alternate_axis_{kind}", alternate_axis_window_kernel(kind))
-    assert UINT16_RANGE_WARNING in capfd.readouterr().err
+    # Layout probes both axes and Verify repeats the analysis. Only the
+    # selected access in Vectorize should warn.
+    assert capfd.readouterr().err.count(f"B8/B16 v{kind} on buffer") == 1
     assert_vector_axis(captured["VerifyParallelToPTO_before"], 1)
     assert_uint16_offset_cast(captured["VectorizeParallelToPTO_after"], kind)
 
@@ -132,12 +173,58 @@ def test_native_index_can_address_a_larger_owner(kind, origin):
     assert int(base) == origin and str(offsets.dtype) == "uint16x128"
 
 
-def affine_large_window_kernel(kind, address_form, index_mode=None, *, origin=66000, stride=2):
+def uint32_window_kernel(kind, dtype, origin, *, subtract=False):
+    size_in, size_out = (70000, 128) if kind == "gather" else (128, 70000)
+
+    @T.prim_func
+    def main(A: T.Tensor((size_in,), dtype), I: T.Tensor((128,), "uint32"), C: T.Tensor((size_out,), dtype)):
+        with T.Kernel(1):
+            x = T.alloc_shared((size_in,), dtype)
+            idx = T.alloc_shared((128,), "uint32")
+            y = T.alloc_shared((size_out,), dtype)
+            T.copy(A, x)
+            T.copy(I, idx)
+            T.copy(C, y)
+            with T.SimdVF(lanes=128):
+                for i in T.Parallel(128):
+                    pos = T.meta_var(origin - idx[i] if subtract else origin + idx[i])
+                    if kind == "gather":
+                        y[i] = x[pos]
+                    else:
+                        y[pos] = x[i]
+            T.copy(y, C)
+
+    return main
+
+
+@pytest.mark.pto
+@pytest.mark.parametrize(
+    "kind,dtype,origin,subtract,expected_base",
+    [
+        ("gather", "float16", 66000, False, 66000),
+        ("scatter", "int8", 4464, False, 4464),  # Exactly 65536 elements remain.
+        ("scatter", "int8", 4463, False, 0),  # One too many.
+        ("gather", "float16", 66000, True, 0),  # The residual can be negative.
+    ],
+)
+def test_uint32_offset_uses_remaining_capacity(kind, dtype, origin, subtract, expected_base, capfd):
+    kernel = uint32_window_kernel(kind, dtype, origin, subtract=subtract)
+    _, captured = lower_case(f"remaining_{kind}_{origin}_{subtract}", kernel)
+    mod = captured["VectorizeParallelToPTO_after"]
+    (indexed,) = calls(mod, f"tl.vmi.v{kind}")
+    assert int(indexed.args[-3]) == expected_base
+    assert_uint16_offset_cast(mod, kind, "uint32")
+    assert capfd.readouterr().err.count("silent truncation") == int(expected_base == 0)
+    if expected_base:
+        assert not calls(mod, "tl.vmi.vadd")
+    else:
+        assert calls(mod, "tl.vmi.vsub" if subtract else "tl.vmi.vadd")
+
+
+def affine_large_window_kernel(kind, address_form, *, reverse=False, origin=66000, stride=2):
     size_in, size_out = (70000, 384) if kind == "gather" else (384, 70000)
     extent = 270
-    index_start = 32760 if index_mode == "wrapped_int16" else 0
-    cast_index = index_mode in ("int16", "wrapped_int16")
-    view_size = index_start + stride * (extent - 1) + 1
+    view_size = stride * (extent - 1) + 1
 
     @T.prim_func
     def main(A: T.Tensor((size_in,), "float16"), C: T.Tensor((size_out,), "float16")):
@@ -153,114 +240,77 @@ def affine_large_window_kernel(kind, address_form, index_mode=None, *, origin=66
             T.copy(C, y)
             with T.SimdVF(lanes=128):
                 for i in T.Parallel(extent):
-                    coord = stride * (extent - 1 - i) if index_mode == "reverse" else index_start + stride * i
-                    if index_mode == "round_trip":
-                        index = T.meta_var(stride * T.cast(T.cast(i, "uint16"), "int32"))
-                    elif index_mode == "unsigned":
-                        index = T.meta_var(T.uint32(stride) * T.cast(i, "uint32"))
-                    else:
-                        index = T.meta_var(T.cast(coord, "int16") if cast_index else coord)
-                    flat_index = T.meta_var(T.cast(origin + index, "uint32") if index_mode == "cast_address" else origin + index)
+                    index = stride * (extent - 1 - i) if reverse else stride * i
                     if kind == "gather":
                         if address_form == "strided":
                             y[i] = view[1, index]
                         elif address_form == "shifted":
                             y[i] = view[index]
                         else:
-                            y[i] = raw[flat_index]
+                            y[i] = raw[origin + index]
                     else:
                         if address_form == "strided":
                             view[1, index] = x[i]
                         elif address_form == "shifted":
                             view[index] = x[i]
                         else:
-                            raw[flat_index] = x[i]
+                            raw[origin + index] = x[i]
             T.copy(y, C)
 
     return main
 
 
 @pytest.mark.pto
-@pytest.mark.parametrize(
-    "address_form,index_mode",
-    [("flat", None), ("strided", None), ("shifted", None), ("flat", "cast_address"), ("shifted", "round_trip"), ("flat", "unsigned")],
-)
-def test_b16_equivalent_affine_addresses_use_narrow_offsets(address_form, index_mode):
-    kernel = affine_large_window_kernel("gather", address_form, index_mode)
-    _, captured = lower_case(f"affine_large_window_{address_form}_{index_mode}", kernel)
+@pytest.mark.parametrize("address_form", ["flat", "strided", "shifted"])
+def test_b16_equivalent_affine_addresses_use_narrow_offsets(address_form):
+    kernel = affine_large_window_kernel("gather", address_form)
+    _, captured = lower_case(f"affine_large_window_{address_form}", kernel)
     converted = captured["VectorizeParallelToPTO_after"]
     (gather,) = calls(converted, "tl.vmi.vgather")
     assert str(gather.args[1].dtype) == "int32"
     assert str(gather.args[2].dtype) == "uint16x128"
-    assert not calls(converted, "tl.vmi.vcvt")
+    assert calls(converted, "tl.vmi.vcvt")
 
 
 @pytest.mark.pto
 @pytest.mark.parametrize("address_form", ["flat", "strided", "shifted"])
 def test_b16_descending_affine_addresses_use_narrow_offsets(address_form):
-    kernel = affine_large_window_kernel("gather", address_form, "reverse")
+    kernel = affine_large_window_kernel("gather", address_form, reverse=True)
     _, captured = lower_case(f"descending_large_window_{address_form}", kernel)
     converted = captured["VectorizeParallelToPTO_after"]
     (gather,) = calls(converted, "tl.vmi.vgather")
     assert str(gather.args[2].dtype) == "uint16x128"
-    assert not calls(converted, "tl.vmi.vcvt")
+    assert len(calls(converted, "tl.vmi.vcvt")) == 1
+    (chunk,) = nodes(converted, tvm.tirx.For)
+    analyzer = tvm.arith.Analyzer()
+    for q, expected in enumerate((66284, 66028, 66000)):
+        base = tvm.tirx.stmt_functor.substitute(gather.args[1], {chunk.loop_var: q})
+        assert int(analyzer.simplify(base)) == expected
+
+
+@T.prim_func
+def uniform_row_window(A: T.Tensor((76800,), "float16"), I: T.Tensor((32,), "uint8"), C: T.Tensor((128,), "float16")):
+    with T.Kernel(1):
+        raw = T.alloc_shared((76800,), "float16")
+        idx = T.alloc_shared((32,), "uint8")
+        y = T.alloc_shared((128,), "float16")
+        view = tvm.tirx.decl_buffer((256, 300), "float16", data=raw.data, strides=(300, 1), scope="shared.dyn")
+        T.copy(A, raw)
+        T.copy(I, idx)
+        with T.SimdVF(lanes=128):
+            for i in T.Parallel(128):
+                y[i] = view[idx[0], 2 * i]
+        T.copy(y, C)
 
 
 @pytest.mark.pto
-def test_b16_relative_window_keeps_proven_nonnegative_signed_index():
-    kernel = affine_large_window_kernel("gather", "shifted", "int16")
-    _, captured = lower_case("signed_large_window", kernel)
-    (gather,) = calls(captured["VectorizeParallelToPTO_after"], "tl.vmi.vgather")
-    assert int(gather.args[1]) == 66000
-    assert str(gather.args[2].dtype) == "int16x128"
-
-
-@pytest.mark.pto
-def test_b16_relative_window_rejects_signed_index_wrapping_on_cast():
-    # A cast of 32768 to int16 yields -32768, which reaches owner element 0.
-    # Reinterpreting the narrow signed carrier would reach 65536 instead.
-    kernel = affine_large_window_kernel("gather", "shifted", "wrapped_int16", origin=32768)
-    with pytest.raises(Exception, match="B16 indexed access cannot prove the input of a vector int32-to-int16 cast fits in int16"):
-        # Exercise PTO admission without the scheduler's int16 interval analysis.
-        lower_case("signed_large_window_wrap", kernel, auto_schedule=False)
-
-
-def uniform_row_window(use_remainder):
-    @T.prim_func
-    def main(
-        A: T.Tensor((76800,), "float16"),
-        I: T.Tensor((32,), "uint8"),
-        C: T.Tensor((128,), "float16"),
-    ):
-        with T.Kernel(1):
-            raw = T.alloc_shared((76800,), "float16")
-            idx = T.alloc_shared((32,), "uint8")
-            y = T.alloc_shared((128,), "float16")
-            view = tvm.tirx.decl_buffer((256, 300), "float16", data=raw.data, strides=(300, 1), scope="shared.dyn")
-            T.copy(A, raw)
-            T.copy(I, idx)
-            with T.SimdVF(lanes=128):
-                for i in T.Parallel(128):
-                    if use_remainder:
-                        y[i] = view[T.truncmod(300, T.cast(idx[0], "int32")), 2 * i]
-                    else:
-                        y[i] = view[idx[0], 2 * i]
-            T.copy(y, C)
-
-    return main
-
-
-@pytest.mark.pto
-@pytest.mark.parametrize("use_remainder", [False, True], ids=["load", "remainder"])
-def test_b16_rebased_address_keeps_uniform_loaded_row_scalar(use_remainder):
-    _, captured = lower_case("uniform_row_window", uniform_row_window(use_remainder))
+def test_b16_rebased_address_keeps_uniform_loaded_row_scalar():
+    _, captured = lower_case("uniform_row_window", uniform_row_window)
     (gather,) = calls(captured["VectorizeParallelToPTO_after"], "tl.vmi.vgather")
     base, offsets = gather.args[1:3]
     assert str(base.dtype) == "int32"
     assert str(offsets.dtype) == "uint16x128"
-    loads = []
-    tvm.tirx.stmt_functor.post_order_visit(base, lambda node: loads.append(node) if isinstance(node, tvm.tirx.BufferLoad) else None)
-    (row,) = loads
+    (row,) = nodes(base, tvm.tirx.BufferLoad)
     assert str(row.dtype) == "uint8" and int(row.indices[0]) == 0
 
 
@@ -291,6 +341,41 @@ def test_b16_rebased_address_uses_the_saved_index_value():
     assert len(calls(converted, "tl.vmi.vscatter")) == 1
 
 
+def saved_offset_window_kernel(mode):
+    @T.prim_func
+    def main(A: T.Tensor((70000,), "float16"), I: T.Tensor((128,), "uint16"), C: T.Tensor((128,), "float16")):
+        with T.Kernel(1):
+            x = T.alloc_shared((70000,), "float16")
+            idx = T.alloc_shared((128,), "uint16")
+            y = T.alloc_shared((128,), "float16")
+            T.copy(A, x)
+            T.copy(I, idx)
+            with T.SimdVF(lanes=128):
+                for i in T.Parallel(128):
+                    if mode == "add":
+                        j = T.bind(idx[i] + T.uint16(1))
+                    elif mode == "sub":
+                        j = T.bind(idx[i] - T.uint16(1))
+                    else:
+                        j = T.bind(idx[i] + idx[i])
+                    idx[i] = 0
+                    y[i] = x[66000 + T.cast(j, "int32")]
+            T.copy(y, C)
+
+    return main
+
+
+@pytest.mark.pto
+@pytest.mark.parametrize("mode", ["add", "sub", "sum"])
+def test_b16_saved_offset_uses_type_and_expression_bounds(mode):
+    _, captured = lower_case(f"saved_offset_window_{mode}", saved_offset_window_kernel(mode))
+    mod = captured["VectorizeParallelToPTO_after"]
+    (gather,) = calls(mod, "tl.vmi.vgather")
+    assert int(gather.args[1]) == 66000
+    assert str(gather.args[2].dtype) == "uint16x128"
+    assert not calls(mod, "tl.vmi.vcvt")
+
+
 def saved_index_window_kernel(address_form, index_dtype, *, explicit_widen=False):
     @T.prim_func
     def main(A: T.Tensor((70000,), "float16"), I: T.Tensor((128,), index_dtype), C: T.Tensor((128,), "float16")):
@@ -308,10 +393,7 @@ def saved_index_window_kernel(address_form, index_dtype, *, explicit_widen=False
                 for i in T.Parallel(128):
                     old = idx[i]
                     idx[i] = 0
-                    if index_dtype == "int8":
-                        offset = T.meta_var(T.cast(T.cast(old, "uint8"), "int16") + T.int16(1))
-                    else:
-                        offset = T.meta_var(T.cast(old, "int32") if explicit_widen else old)
+                    offset = T.meta_var(T.cast(old, "int32") if explicit_widen else old)
                     if address_form == "strided":
                         y[i] = view[1, offset]
                     elif address_form == "shifted":
@@ -336,44 +418,13 @@ def test_b16_rebased_address_accepts_explicit_widening_of_saved_uint16(address_f
 
 
 @pytest.mark.pto
-def test_b16_rebased_address_accepts_arithmetic_on_widened_unsigned_byte():
-    kernel = saved_index_window_kernel("shifted", "int8")
-    _, captured = lower_case("widened_byte_arithmetic_window", kernel)
-    (gather,) = calls(captured["VectorizeParallelToPTO_after"], "tl.vmi.vgather")
-    assert int(gather.args[1]) == 66000
-    assert str(gather.args[2].dtype) == "int16x128"
-
-
-@pytest.mark.pto
 @pytest.mark.parametrize("index_dtype,explicit_widen", [("int32", False), ("int16", False), ("int16", True)])
 @pytest.mark.parametrize("address_form", ["flat", "shifted"])
-def test_b16_unproven_saved_index_is_narrowed_after_adding_origin(address_form, index_dtype, explicit_widen):
+def test_b16_unproven_saved_index_is_narrowed_after_adding_origin(address_form, index_dtype, explicit_widen, capfd):
     kernel = saved_index_window_kernel(address_form, index_dtype, explicit_widen=explicit_widen)
     _, captured = lower_case(f"wide_saved_window_{address_form}", kernel)
+    assert capfd.readouterr().err.count("B8/B16 vgather on buffer") == 1
     mod = captured["VectorizeParallelToPTO_after"]
     assert_uint16_offset_cast(mod, "gather")
     (add,) = calls(mod, "tl.vmi.vadd")
     assert str(add.dtype) == "int32x128"
-
-
-@pytest.mark.pto
-@pytest.mark.parametrize("owner_size,origin,source_dtype,index_dtype", [(512, 256, "uint8", "uint16"), (70000, 66000, "int16", "int16")])
-def test_b16_view_accepts_widened_unsigned_byte_index(owner_size, origin, source_dtype, index_dtype):
-    @T.prim_func
-    def main(A: T.Tensor((owner_size,), "float16"), I: T.Tensor((128,), source_dtype), C: T.Tensor((128,), "float16")):
-        with T.Kernel(1):
-            raw = T.alloc_shared((owner_size,), "float16")
-            idx = T.alloc_shared((128,), source_dtype)
-            y = T.alloc_shared((128,), "float16")
-            view = tvm.tirx.decl_buffer((256,), "float16", data=raw.data, elem_offset=origin, scope="shared.dyn")
-            T.copy(A, raw)
-            T.copy(I, idx)
-            with T.SimdVF(lanes=128):
-                for i in T.Parallel(128):
-                    y[i] = view[T.cast(T.cast(idx[i], "uint8"), index_dtype)]
-            T.copy(y, C)
-
-    _, captured = lower_case("widened_byte_window", main)
-    (gather,) = calls(captured["VectorizeParallelToPTO_after"], "tl.vmi.vgather")
-    assert int(gather.args[1]) == origin
-    assert str(gather.args[2].dtype) == f"{index_dtype}x128"

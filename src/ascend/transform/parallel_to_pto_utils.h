@@ -318,7 +318,9 @@ PrimExpr MakeIndexedMemoryDescriptor(const IndexedMemoryOwner &owner,
 
 /*! Scalar instruction base and vector element offsets. Computed coordinates
  * may reference the mapping's chunk or lane variables. Loaded indices retain
- * their source expressions. */
+ * their source expressions. For active lanes the caller must keep index
+ * arithmetic and casts within their types, offsets representable, and
+ * accesses within the allocation. */
 struct PtoIndexedAccessPlan {
   PrimExpr base;
   PrimExpr offsets;
@@ -326,8 +328,8 @@ struct PtoIndexedAccessPlan {
    */
   Optional<PrimExpr> version_index;
   PrimExpr descriptor_extent;
-  bool generate_uint16_coordinates = false;
-  /*! The final uint16 cast relies on the caller's active-lane bounds. */
+  /*! The implicit uint16 conversion relies on caller-provided bounds.
+   * Only the final vectorization pass reports this to the user. */
   bool unproven_uint16_range = false;
 };
 

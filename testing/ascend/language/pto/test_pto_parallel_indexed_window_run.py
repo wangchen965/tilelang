@@ -10,6 +10,9 @@ from test_pto_parallel_indexed_window import (
     outer_range_window_kernel,
     saved_index_window_kernel,
     saved_large_window,
+    saved_offset_window_kernel,
+    scalar_terms_kernel,
+    uint32_window_kernel,
 )
 
 
@@ -20,6 +23,15 @@ def test_b16_window_with_block_dependent_base_numerics(npu):
     output = torch.full((2, 128), 211, dtype=torch.float16)
     expected = torch.stack([source[index], source[35000 + index]])
     _run("outer_range_window", outer_range_window_kernel(flat=True), [source, index.to(torch.uint16), output], expected, npu)
+
+
+@pytest.mark.pto
+def test_b16_interleaved_scalar_terms_numerics(npu):
+    source = (torch.arange(70000) % 113).to(torch.float16)
+    index = (37 * torch.arange(128) + 11) % 255 + 1
+    output = torch.full((2, 128), -1, dtype=torch.float16)
+    expected = torch.stack([source[66000 + index], source[66256 + index]])
+    _run("scalar_terms_interleaved", scalar_terms_kernel("interleaved"), [source, index.to(torch.uint16), output], expected, npu)
 
 
 @pytest.mark.pto
@@ -41,21 +53,36 @@ def test_b16_alternate_axis_with_masked_wide_window_numerics(kind, npu):
 
 
 @pytest.mark.pto
+@pytest.mark.parametrize("kind,dtype,origin", [("gather", "float16", 66000), ("scatter", "int8", 4464)])
+def test_uint32_offset_remaining_capacity_numerics(kind, dtype, origin, npu):
+    # Include both ends of the window, including offset 65535 for the scatter.
+    index = torch.arange(128) * (69999 - origin) // 127
+    positions = origin + index
+    size_in, size_out = (70000, 128) if kind == "gather" else (128, 70000)
+    source = (torch.arange(size_in) % 113).to(getattr(torch, dtype))
+    output = torch.full((size_out,), -1, dtype=source.dtype)
+    expected = output.clone()
+    if kind == "gather":
+        expected[:] = source[positions]
+    else:
+        expected[positions] = source
+    kernel = uint32_window_kernel(kind, dtype, origin)
+    _run(f"remaining_{kind}_{origin}", kernel, [source, index.to(torch.uint32), output], expected, npu)
+
+
+@pytest.mark.pto
 @pytest.mark.parametrize(
-    "kind,address_form,index_mode,origin,stride",
+    "kind,address_form,reverse,origin,stride",
     [
-        ("gather", "flat", None, 66000, 2),
-        ("scatter", "flat", None, 66000, 2),
-        ("gather", "flat", "cast_address", 66000, 2),
-        ("scatter", "shifted", "round_trip", 66000, 2),
-        ("gather", "shifted", "reverse", 66000, 2),
-        ("scatter", "flat", "reverse", 0, 256),
-        ("gather", "shifted", "int16", 66000, 2),
+        ("gather", "flat", False, 66000, 2),
+        ("scatter", "flat", False, 66000, 2),
+        ("gather", "shifted", True, 66000, 2),
+        ("scatter", "flat", True, 0, 256),
     ],
 )
-def test_b16_affine_window_numerics(kind, address_form, index_mode, origin, stride, npu):
+def test_b16_affine_window_numerics(kind, address_form, reverse, origin, stride, npu):
     positions = origin + stride * torch.arange(270)
-    if index_mode == "reverse":
+    if reverse:
         positions = positions.flip((0,))
     size_in, size_out = (70000, 384) if kind == "gather" else (384, 70000)
     source = (torch.arange(size_in) % 113 - 56).to(torch.float16)
@@ -65,8 +92,8 @@ def test_b16_affine_window_numerics(kind, address_form, index_mode, origin, stri
         expected[:270] = source[positions]
     else:
         expected[positions] = source[:270]
-    kernel = affine_large_window_kernel(kind, address_form, index_mode, origin=origin, stride=stride)
-    _run(f"affine_large_window_{kind}_{address_form}_{index_mode}", kernel, [source, output], expected, npu)
+    kernel = affine_large_window_kernel(kind, address_form, reverse=reverse, origin=origin, stride=stride)
+    _run(f"affine_large_window_{kind}_{address_form}_{reverse}", kernel, [source, output], expected, npu)
 
 
 @pytest.mark.pto
@@ -81,19 +108,22 @@ def test_b16_rebased_saved_index_numerics(npu):
 
 
 @pytest.mark.pto
-@pytest.mark.parametrize("index_dtype", ["uint16", "int8"])
-def test_b16_rebased_address_preserves_saved_index_arithmetic_numerics(index_dtype, npu):
+@pytest.mark.parametrize("mode", ["add", "sub", "sum"])
+def test_b16_saved_offset_window_numerics(mode, npu):
+    source = torch.zeros(70000, dtype=torch.float16)
+    source[66000:67000] = torch.arange(1000, dtype=torch.float16)
+    index = torch.arange(257, 385)
+    offsets = {"add": index + 1, "sub": index - 1, "sum": index + index}[mode]
+    index = index.to(torch.uint16)
+    output = torch.full((128,), -1, dtype=torch.float16)
+    _run(f"saved_offset_window_{mode}", saved_offset_window_kernel(mode), [source, index, output], source[66000 + offsets], npu)
+
+
+@pytest.mark.pto
+def test_b16_rebased_address_preserves_saved_index_arithmetic_numerics(npu):
     source = torch.zeros(70000, dtype=torch.float16)
     source[66000:70000] = torch.arange(4000, dtype=torch.float16)
-    index = torch.arange(128, dtype=torch.int64)
-    if index_dtype == "uint16":
-        index = (37 * index + 17) % 2000
-        offsets = index
-    else:
-        index = 2 * index - 1
-        index = index.to(torch.int8)
-        offsets = (index.to(torch.int64) % 256) + 1
+    index = (37 * torch.arange(128) + 17) % 2000
     output = torch.full((128,), 211, dtype=torch.float16)
-    expected = source[66000 + offsets]
-    kernel = saved_index_window_kernel("shifted", index_dtype, explicit_widen=index_dtype == "uint16")
-    _run(f"saved_index_{index_dtype}_window", kernel, [source, index.to(getattr(torch, index_dtype)), output], expected, npu)
+    kernel = saved_index_window_kernel("shifted", "uint16", explicit_widen=True)
+    _run("saved_index_uint16_window", kernel, [source, index.to(torch.uint16), output], source[66000 + index], npu)

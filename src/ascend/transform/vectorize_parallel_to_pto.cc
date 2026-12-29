@@ -1571,39 +1571,6 @@ private:
     return BufferLoad(buffer, scalar_indices);
   }
 
-  PrimExpr ConvertUint16Offset(const ValuePlan &plan, Array<Stmt> *pre) {
-    const PrimExpr &expr = plan.expr;
-    const DataType dtype = DataType::UInt(16);
-    const DataType vector_dtype = VectorDType(dtype, lanes_);
-    if (const auto *integer = expr.as<IntImmNode>()) {
-      return make_const(dtype, integer->value);
-    }
-    if (expr.as<SelectNode>()) {
-      return cast(dtype, ConvertScalarExpr(expr));
-    }
-    if (const auto *var = expr.as<VarNode>()) {
-      if (var == loop_var_.get() || var == unit_mapping_.lane_var.get()) {
-        PrimExpr base =
-            var == loop_var_.get()
-                ? BindChunkToQ(SubstituteLaneZero(unit_mapping_.index_expr))
-                : make_zero(dtype);
-        return EmitBind("offset_vci",
-                        Call(vector_dtype, VmiOp("vci"),
-                             {cast(dtype, analyzer_->Simplify(base))},
-                             {{"size", IntImm(DataType::Int(32), lanes_)}}),
-                        pre);
-      }
-      return cast(dtype, ConvertScalarExpr(expr));
-    }
-    ICHECK(expr.as<AddNode>() || expr.as<SubNode>() || expr.as<MulNode>())
-        << "unsupported proved uint16 offset node " << expr->GetTypeKey();
-    PrimExpr a = ConvertUint16Offset(plan.args[0], pre);
-    PrimExpr b = ConvertUint16Offset(plan.args[1], pre);
-    if (plan.result.IsScalar())
-      return EmitScalarBinary(plan, a, b);
-    return EmitBinary(plan, a, b, plan.op, pre);
-  }
-
   pto::ValueContext UnitContext() const {
     return {values_,   loop_var_,       unit_mapping_, analyzer_,
             bind_env_, relaxed_minmax_, &storage_};
@@ -1626,16 +1593,17 @@ private:
                                            buffer_versions_);
     if (plan.unproven_uint16_range) {
       LOG(WARNING)
-          << "[VectorizeParallelToPTO] The compiler cannot prove "
-             "that element offsets fit in uint16 for "
+          << "[VectorizeParallelToPTO] B8/B16 "
           << (access.is_write ? "vscatter" : "vgather") << " on buffer `"
           << access.buffer->name
-          << "`. Casting to uint16 after address arithmetic. Ensure all "
-             "active offsets are in [0, 65535] and accesses are in bounds.";
+          << "` automatically converts 32-bit element offsets to uint16 with "
+             "vcvt. The compiler could not split out a safe scalar base or "
+             "prove that all active offsets are in [0, 65535]. To avoid "
+             "silent truncation, ensure all active offsets fit this range "
+             "and access the buffer in bounds.";
     }
     PrimExpr base = ConvertScalarExpr(BindChunkToQ(plan.base));
-    auto [offsets, kind] =
-        ConvertIndexExpr(plan.offsets, plan.generate_uint16_coordinates, pre);
+    auto [offsets, kind] = ConvertIndexExpr(plan.offsets, pre);
     offsets = BroadcastToLanes("offset_brc", offsets, pre, kind);
     // VMI gather and scatter only access memory for active lanes, so tail
     // offsets can be passed directly. PTODSL normalizes the offset carrier.
@@ -1948,18 +1916,13 @@ private:
   // Only a complete index may bypass compute planning for scalar address
   // arithmetic such as tirx.Mod. Keep the value kind for one-lane broadcasts.
   std::pair<PrimExpr, ValueKind> ConvertIndexExpr(const PrimExpr &expr,
-                                                  bool generate_uint16,
                                                   Array<Stmt> *pre) {
-    if (!generate_uint16 &&
-        (pto::IsPtoScalarCoordinate(expr, loop_var_, bind_env_,
-                                    unit_mapping_) ||
-         (expr.as<ModNode>() && UnitContext().CanScalarizeIndex(expr)))) {
+    if (pto::IsPtoScalarCoordinate(expr, loop_var_, bind_env_, unit_mapping_) ||
+        (expr.as<ModNode>() && UnitContext().CanScalarizeIndex(expr))) {
       return {ConvertScalarExpr(expr), ValueKind::kScalar};
     }
     auto plan = Plan(expr);
-    PrimExpr value =
-        generate_uint16 ? ConvertUint16Offset(plan, pre) : EmitValue(plan, pre);
-    return {value, plan.result.kind};
+    return {EmitValue(plan, pre), plan.result.kind};
   }
 
   PrimExpr EmitLoad(const BufferLoadNode *load, const ValuePlan &plan,

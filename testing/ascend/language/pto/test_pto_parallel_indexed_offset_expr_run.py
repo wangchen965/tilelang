@@ -81,15 +81,17 @@ def test_local_float_offset_numerics(storage, bind_cast, dtype, npu):
 
 
 @pytest.mark.pto
-@pytest.mark.parametrize("kind", ["scatter", "gather"])
+@pytest.mark.parametrize("kind", ["scatter", "gather", "narrow"])
 def test_chunk_uniform_saved_mask_numerics(kind, npu):
-    source = torch.arange(256, dtype=torch.float32) + 10
+    source = torch.arange(256, dtype=torch.float16 if kind == "narrow" else torch.float32) + 10
     index = torch.ones(256, dtype=torch.int32)
     output = torch.full_like(source, -777)
     expected = output.clone()
     if kind == "scatter":
         expected[3:5] = source[[7, 135]]
     else:
+        if kind == "narrow":
+            index[3], index[4] = -125, 132
         expected[:128] = source[3]
         expected[128:] = source[4]
     _run(f"saved_mask_{kind}", saved_mask_offset_kernel(kind), [source, index, output], expected, npu)

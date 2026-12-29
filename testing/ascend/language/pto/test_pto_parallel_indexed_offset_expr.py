@@ -3,7 +3,6 @@
 import pytest
 
 from test_pto_parallel_gather_scatter import (
-    UINT16_RANGE_WARNING,
     ascend_transform,
     assert_vector_axis,
     binding_values,
@@ -46,7 +45,7 @@ def integer_offset_kernel(kind, dtype="int32"):
 
 
 @pytest.mark.pto
-def test_clamped_gather_offset_keeps_proven_bounds(capfd):
+def test_clamped_gather_offset_converts_after_clamping():
     _, captured = lower_case("clamped_gather", integer_offset_kernel("clamp", "float16"))
     mod = captured["VectorizeParallelToPTO_after"]
     (gather,) = calls(mod, "tl.vmi.vgather")
@@ -55,7 +54,6 @@ def test_clamped_gather_offset_keeps_proven_bounds(capfd):
     assert cast.op.name == "tl.vmi.vcvt" and str(cast.dtype) == "uint16x128"
     minimum = bindings[cast.args[0]]
     assert minimum.op.name == "tl.vmi.vmins" and bindings[minimum.args[0]].op.name == "tl.vmi.vmaxs"
-    assert UINT16_RANGE_WARNING not in capfd.readouterr().err
 
 
 def lazy_offset_kernel(mode="division"):
@@ -73,6 +71,9 @@ def lazy_offset_kernel(mode="division"):
                         y[i] = a[T.if_then_else(k > 0, 128 // k, 0) + idx[i]]
                     elif mode == "constant":
                         y[i] = a[T.if_then_else(k > 0, 128, 0) + idx[i]]
+                    elif mode == "saved":
+                        j = T.bind(T.if_then_else(k > 0, idx[i], 0))
+                        y[i] = a[j]
                     else:
                         y[i] = a[T.if_then_else(k > 0, i, 0) + idx[i]]
             T.copy(y, C)
@@ -96,6 +97,12 @@ def test_lazy_gather_offset_preserves_scalar_branch(mode):
 def test_lazy_gather_offset_still_requires_scalar_arms():
     with pytest.raises(tvm.error.InternalError, match="lane-uniform scalar if_then_else offset"):
         lower_case("lazy_gather_varying", lazy_offset_kernel("varying"))
+
+
+@pytest.mark.pto
+def test_saved_lazy_gather_offset_requires_scalar_arms():
+    with pytest.raises(tvm.error.InternalError, match="indexed if_then_else requires a scalar condition and arms"):
+        lower_case("lazy_gather_saved", lazy_offset_kernel("saved"))
 
 
 def local_float_offset_kernel(storage, bind_cast, dtype="float32", *, direct=False):
@@ -191,11 +198,16 @@ def test_chunk_uniform_saved_mask_keeps_its_register(kind):
 
 
 @pytest.mark.pto
-def test_chunk_uniform_mask_gather_checks_vector_narrowing():
-    # The inner gather produces a full-width register despite its uniform
-    # address. Bounding the offset after the cast cannot prevent saturation.
-    with pytest.raises(tvm.error.InternalError, match="cannot prove the input of a vector int32-to-int16 cast fits in int16"):
-        lower_case("saved_mask_narrow", saved_mask_offset_kernel("narrow"))
+def test_chunk_uniform_mask_gather_keeps_explicit_vector_cast():
+    _, captured = lower_case("saved_mask_narrow", saved_mask_offset_kernel("narrow"))
+    mod = captured["VectorizeParallelToPTO_after"]
+    inner, outer = calls(mod, "tl.vmi.vgather")
+    bindings = binding_values(mod)
+    mask = bindings[outer.args[2]]
+    assert mask.op.name == "tl.vmi.vand"
+    cast = bindings[mask.args[0]]
+    assert cast.op.name == "tl.vmi.vcvt" and str(cast.dtype) == "int16x128"
+    assert bindings[cast.args[0]].same_as(inner)
 
 
 def scalar_select_coordinate_cast_kernel(extent=256):

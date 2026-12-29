@@ -33,7 +33,7 @@ def uniform_store_kernel(value_kind="vector", extent=256, *, select_target=False
 @pytest.mark.pto
 @pytest.mark.parametrize("value_kind", ["scalar", "vector"])
 @pytest.mark.parametrize("extent", [256, 150])
-def test_uniform_store_broadcasts_actual_nonzero_offset(value_kind, extent):
+def test_uniform_store_broadcasts_full_offset(value_kind, extent):
     _, captured = gs.lower_case(f"uniform_store_{value_kind}_{extent}", uniform_store_kernel(value_kind, extent))
     mod = captured["VectorizeParallelToPTO_after"]
     scatter = gs.calls(mod, "tl.vmi.vscatter")
@@ -50,7 +50,7 @@ def test_uniform_store_broadcasts_actual_nonzero_offset(value_kind, extent):
     bindings = gs.binding_values(mod)
     offsets = bindings[scatter.args[3]]
     assert offsets.op.name == "tl.vmi.vbrc"
-    assert int(offsets.args[0]) == 131, "scatter consumes the real nonzero uniform offset"
+    assert int(offsets.args[0]) == 131
     mask = bindings[scatter.args[4]]
     assert mask.op.name == "tl.vmi.create_mask"
     if extent == 150:
@@ -75,10 +75,11 @@ def test_unconditional_uniform_store_keeps_scalar_select_target():
     bindings = gs.binding_values(mod)
     offsets = bindings[scatter.args[3]]
     assert offsets.op.name == "tl.vmi.vbrc"
+    assert int(scatter.args[2]) == 0
     target = offsets.args[0]
     assert isinstance(target, tvm.tirx.Select)
     assert int(target.true_value) == 131 and int(target.false_value) == 135
-    # The scalar load can be inline or bound before the broadcast.
+    # The scalar load can be inline or bound before the scatter.
     condition = tvm.tirx.stmt_functor.substitute(target.condition, bindings)
     (read,) = nodes(condition, tvm.tirx.BufferLoad)
     assert read.buffer.name == "x" and int(read.indices[0]) == 0

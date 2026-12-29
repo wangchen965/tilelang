@@ -13,8 +13,6 @@ from tilelang.ascend import transform as ascend_transform
 from tilelang.ascend.target import normalize_pto_target
 from tilelang.engine.lower import lower
 
-UINT16_RANGE_WARNING = "cannot prove that element offsets fit in uint16"
-
 
 @T.prim_func
 def gather_f32(A: T.Tensor((256,), "float32"), I: T.Tensor((256,), "int32"), C: T.Tensor((256,), "float32")):
@@ -570,6 +568,10 @@ def test_design_case_uses_real_parallel_lowering(name):
         assert scatter
     else:
         assert gather
+    if name == "V2_versioned":
+        start, extent, _ = gather[0].args[0].args
+        assert not isinstance(start.indices[0], tvm.tirx.IntImm)
+        assert int(extent) == 256 and int(gather[0].args[1]) == 0
     assert artifact.kernel_source
     assert not calls(after, "tl.vmi.vinterpret_cast"), "the PTOAS DSL normalizes same-width offset signedness"
     for call in gather:
@@ -654,10 +656,13 @@ def test_fragment_is_rejected():
 
 
 @pytest.mark.pto
-def test_b16_wide_window_warns_before_narrowing(capfd):
+def test_b16_wide_window_warns_before_converting_loaded_offsets(capfd):
     _, captured = lower_case("wide_window", wide_window)
     assert_uint16_offset_cast(captured["VectorizeParallelToPTO_after"], "gather")
-    assert "active offsets are in [0, 65535]" in capfd.readouterr().err
+    warning = capfd.readouterr().err
+    assert warning.count("B8/B16 vgather on buffer `table`") == 1
+    assert "uint16 with vcvt" in warning and "silent truncation" in warning
+    assert "safe scalar base" in warning and "[0, 65535]" in warning
 
 
 @pytest.mark.pto
@@ -995,25 +1000,22 @@ def explicit_narrow_index_kernel(kind="gather", extent=150):
 @pytest.mark.parametrize("kind", ["gather", "scatter"])
 @pytest.mark.parametrize("index_dtype", ["int32", "uint32"])
 @pytest.mark.parametrize("extent", [256, 150])
-def test_b16_access_warns_on_implicit_offset_narrowing(kind, index_dtype, extent, capfd):
+def test_b16_access_silently_narrows_loaded_offsets(kind, index_dtype, extent, capfd):
     _, captured = lower_case(
         f"implicit_narrow_{kind}_{index_dtype}_{extent}",
         indexed_kernel(kind, "float16", 128, extent, index_dtype=index_dtype),
     )
     assert_uint16_offset_cast(captured["VectorizeParallelToPTO_after"], kind, index_dtype)
-    warning = capfd.readouterr().err
-    assert f"v{kind} on buffer" in warning
-    assert warning.count(UINT16_RANGE_WARNING) == 1
+    assert "[VectorizeParallelToPTO]" not in capfd.readouterr().err
 
 
 @pytest.mark.pto
 @pytest.mark.parametrize("kind", ["gather", "scatter"])
-def test_b16_access_preserves_explicit_source_narrowing(kind, capfd):
+def test_b16_access_preserves_explicit_source_narrowing(kind):
     _, captured = lower_case(f"explicit_narrow_{kind}", explicit_narrow_index_kernel(kind))
     mod = captured["VectorizeParallelToPTO_after"]
     assert_uint16_offset_cast(mod, kind)
     assert len(calls(mod, "tl.vmi.vcvt")) == 1
-    assert UINT16_RANGE_WARNING not in capfd.readouterr().err
 
 
 @pytest.mark.pto
@@ -1034,9 +1036,9 @@ def test_explicit_source_index_widening_is_preserved(kind):
     assert len(conversions) == 1 and str(conversions[0].dtype) == "int32x128"
 
 
-def native16_offset_view_kernel(kind="gather", payload_dtype="float16"):
-    source_size = 40400 if kind == "gather" else 384
-    output_size = 384 if kind == "gather" else 40400
+def native16_offset_view_kernel(kind="gather", payload_dtype="float16", owner_size=40400):
+    source_size = owner_size if kind == "gather" else 384
+    output_size = 384 if kind == "gather" else owner_size
 
     @T.prim_func
     def main(A: T.Tensor((source_size,), payload_dtype), I: T.Tensor((384,), "uint16"), C: T.Tensor((output_size,), payload_dtype)):
@@ -1062,17 +1064,29 @@ def native16_offset_view_kernel(kind="gather", payload_dtype="float16"):
 
 @pytest.mark.pto
 @pytest.mark.parametrize("kind", ["gather", "scatter"])
-@pytest.mark.parametrize("payload_dtype", ["float16", "float32"])
-def test_native16_address_arithmetic_keeps_wide_intermediates(kind, payload_dtype):
-    _, captured = lower_case(f"native16_{kind}_{payload_dtype}_offset_view", native16_offset_view_kernel(kind, payload_dtype))
+@pytest.mark.parametrize(
+    "payload_dtype,owner_size,expected_base",
+    [("int8", 65536, 0), ("int8", 65537, 40000), ("float16", 65536, 0), ("float16", 65537, 40000), ("float32", 40400, 0)],
+)
+def test_native16_view_origin_depends_on_allocation_capacity(kind, payload_dtype, owner_size, expected_base):
+    # Every view contains 384 elements. The backing allocation determines
+    # whether a uint16 instruction offset can cover the entire buffer.
+    kernel = native16_offset_view_kernel(kind, payload_dtype, owner_size)
+    _, captured = lower_case(f"native16_{kind}_{payload_dtype}_{owner_size}_offset_view", kernel)
     mod = captured["VectorizeParallelToPTO_after"]
-    if payload_dtype == "float16":
-        (indexed,) = calls(mod, f"tl.vmi.v{kind}")
-        assert int(indexed.args[-3]) == 40000 and str(indexed.args[-2].dtype) == "uint16x128"
+    (indexed,) = calls(mod, f"tl.vmi.v{kind}")
+    assert int(indexed.args[-3]) == expected_base
+    bindings = binding_values(mod)
+    offset = bindings[indexed.args[-2]]
+    if expected_base:
+        assert offset.op.name == "tl.vmi.vload" and str(offset.dtype) == "uint16x128"
+        assert not calls(mod, "tl.vmi.vadd")
         return
-    additions = calls(mod, "tl.vmi.vadd")
-    assert additions and all(str(call.dtype) == "int32x128" for call in additions)
-    assert calls(mod, "tl.vmi.vcvt"), "adding the view origin must not wrap in 16-bit arithmetic"
+    if payload_dtype != "float32":
+        assert_uint16_offset_cast(mod, kind)
+        offset = bindings[offset.args[0]]
+    assert offset.op.name == "tl.vmi.vadd" and str(offset.dtype) == "int32x128"
+    assert int(bindings[offset.args[1]].args[0]) == 40000
 
 
 PACKED_VIEWS = [("float4_e2m1fn", 512, "uint8"), ("uint8", 512, "uint16"), ("uint16", 512, "uint32"), ("uint16", 128, "uint8")]

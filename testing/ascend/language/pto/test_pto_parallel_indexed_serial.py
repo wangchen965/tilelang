@@ -3,7 +3,6 @@
 import pytest
 
 import tilelang.ascend.language as T
-from tilelang import tvm
 from test_pto_parallel_gather_scatter import calls, lower_case
 
 
@@ -53,7 +52,7 @@ def test_b16_scatter_preserves_surrounding_serial_ranges(case):
     scatters = calls(converted, "tl.vmi.vscatter")
     assert len(scatters) == (2 if case == "sequential" else 1)
     assert all(str(scatter.args[3].dtype) == "uint16x128" for scatter in scatters)
-    assert not calls(converted, "tl.vmi.vcvt")
+    assert len(calls(converted, "tl.vmi.vcvt")) == len(scatters)
     assert "pto.vmi.vscatter(" in artifact.kernel_source
 
 
@@ -89,32 +88,3 @@ def test_b16_scatter_preserves_symbolic_serial_range(outside_vf, auto_schedule):
     _, captured = lower_case("b16_scatter_symbolic_serial", symbolic_serial_b16_scatter_kernel(outside_vf), auto_schedule=auto_schedule)
     (scatter,) = calls(captured["VectorizeParallelToPTO_after"], "tl.vmi.vscatter")
     assert str(scatter.args[3].dtype) == "uint16x128"
-
-
-@T.prim_func
-def serial_b16_gather_with_view_origin(
-    A: T.Tensor((65568,), "float16"),
-    I: T.Tensor((128,), "uint16"),
-    C: T.Tensor((2, 128), "float16"),
-):
-    with T.Kernel(1):
-        x = T.alloc_shared((65568,), "float16")
-        idx = T.alloc_shared((128,), "uint16")
-        y = T.alloc_shared((2, 128), "float16")
-        T.copy(A, x)
-        T.copy(I, idx)
-        with T.SimdVF(lanes=128):
-            for t in T.serial(2):
-                view = tvm.tirx.decl_buffer((128,), "float16", data=x.data, elem_offset=T.min(t, 1) + 32, scope="shared.dyn")
-                for i in T.Parallel(128):
-                    y[t, i] = view[idx[i]]
-        T.copy(y, C)
-
-
-@pytest.mark.pto
-def test_b16_gather_rebases_symbolic_view_origin():
-    _, captured = lower_case("b16_gather_symbolic_view", serial_b16_gather_with_view_origin)
-    converted = captured["VectorizeParallelToPTO_after"]
-    (gather,) = calls(converted, "tl.vmi.vgather")
-    assert str(gather.args[2].dtype) == "uint16x128"
-    assert not calls(converted, "tl.vmi.vcvt")

@@ -26,16 +26,21 @@ npu = _npu
 
 @pytest.mark.pto
 @pytest.mark.parametrize("kind", ["gather", "scatter"])
-def test_b16_index_bounds_wide_values_before_narrowing(kind, npu):
+@pytest.mark.parametrize("index_mode", ["bounded", "inline", "bound_cast"])
+def test_b16_signed_index_cast_and_mask(kind, index_mode, npu):
     source = torch.arange(128, dtype=torch.float16) - 50
     permutation = (torch.arange(128, dtype=torch.int32) * 37) % 128
-    indices = torch.where(permutation < 64, permutation - 65536, permutation + 65536)
+    if index_mode == "bounded":
+        indices = torch.where(permutation < 64, permutation - 65536, permutation + 65536)
+    else:
+        # The caller guarantees the signed cast fits before masking.
+        indices = torch.where(permutation < 64, permutation - 32768, permutation + 32640)
     expected = source[permutation.long()]
     if kind == "scatter":
         expected = torch.empty_like(source)
         expected[permutation.long()] = source
     output = torch.full_like(source, -123)
-    _run(f"pack_b16_bounded_{kind}", signed_b16_index_kernel(kind, "bounded"), [indices, source, output], expected, npu)
+    _run(f"pack_b16_{index_mode}_{kind}", signed_b16_index_kernel(kind, index_mode), [indices, source, output], expected, npu)
 
 
 @pytest.mark.pto

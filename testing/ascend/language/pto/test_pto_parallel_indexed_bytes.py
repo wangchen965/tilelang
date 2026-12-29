@@ -4,7 +4,7 @@ import pytest
 
 import tilelang.ascend.language as T
 from tilelang import tvm
-from test_pto_parallel_gather_scatter import UINT16_RANGE_WARNING, assert_uint16_offset_cast, binding_values, calls, lower_case
+from test_pto_parallel_gather_scatter import assert_uint16_offset_cast, binding_values, calls, lower_case
 
 pytestmark = pytest.mark.pto
 
@@ -56,22 +56,35 @@ def test_byte_view_offsets_use_source_signedness_in_address_arithmetic(kind, ind
 
 @pytest.mark.parametrize("kind,uniform_index", [("gather", False), ("scatter", False), ("scatter", True)])
 @pytest.mark.parametrize("index_dtype,index_cast", [("uint8", None), ("int8", "uint8")])
-def test_b16_view_keeps_unsigned_byte_relative_offsets(kind, uniform_index, index_dtype, index_cast):
+def test_b16_view_preserves_unsigned_byte_index(kind, uniform_index, index_dtype, index_cast):
     # Use a full vector and tail even for uniform indices. Parallel(1) can
     # address a single element directly without using a scatter register.
     kernel = byte_offset_view_kernel(kind, index_cast, payload="float16", index_dtype=index_dtype, origin=32, uniform_index=uniform_index)
     _, captured = lower_case(f"b16_byte_view_{kind}_{index_dtype}", kernel)
-    (indexed,) = calls(captured["VectorizeParallelToPTO_after"], f"tl.vmi.v{kind}")
+    mod = captured["VectorizeParallelToPTO_after"]
+    (indexed,) = calls(mod, f"tl.vmi.v{kind}")
     base, offsets = indexed.args[1:3] if kind == "gather" else indexed.args[2:4]
-    assert int(base) == 32
-    assert str(offsets.dtype) == "uint8x128"
+    assert int(base) == 0 and str(offsets.dtype) == "uint16x128"
+    bindings = binding_values(mod)
+    if uniform_index:
+        broadcast = bindings[offsets]
+        assert broadcast.op.name == "tl.vmi.vbrc"
+        add = broadcast.args[0].value
+        assert isinstance(add, tvm.tirx.Add) and int(add.b) == 32
+        assert isinstance(add.a, tvm.tirx.Cast) and str(add.a.value.dtype) == "uint8"
+        assert not calls(mod, "tl.vmi.vcvt")
+    else:
+        assert_uint16_offset_cast(mod, kind)
+        (add,) = calls(mod, "tl.vmi.vadd")
+        assert int(bindings[add.args[1]].args[0]) == 32
+        widen, _ = calls(mod, "tl.vmi.vcvt")
+        assert str(widen.args[0].dtype) == "uint8x128"
 
 
 @pytest.mark.parametrize("kind,uniform_index", [("gather", False), ("scatter", True)])
-def test_b16_view_narrows_signed_byte_address_after_adding_origin(kind, uniform_index, capfd):
+def test_b16_view_narrows_signed_byte_address_after_adding_origin(kind, uniform_index):
     kernel = byte_offset_view_kernel(kind, payload="float16", origin=32, uniform_index=uniform_index)
     _, captured = lower_case(f"b16_signed_byte_view_{kind}", kernel)
-    assert UINT16_RANGE_WARNING in capfd.readouterr().err
     mod = captured["VectorizeParallelToPTO_after"]
     (indexed,) = calls(mod, f"tl.vmi.v{kind}")
     assert int(indexed.args[-3]) == 0
@@ -146,9 +159,13 @@ def test_aligned_version_view_uses_slot_descriptor(kind, scheduled, widen, origi
     start, extent, _ = pointer.args
     assert not isinstance(start.indices[0], tvm.tirx.IntImm)
     assert int(extent) == 256
-    assert int(base) == origin
-    assert str(offsets.dtype) == ("uint16x128" if widen else f"{index_dtype}x128")
-    if not widen:
+    assert int(base) == 0
+    assert str(offsets.dtype) == ("uint16x128" if widen or origin else f"{index_dtype}x128")
+    if origin:
+        assert_uint16_offset_cast(mod, kind)
+        (add,) = calls(mod, "tl.vmi.vadd")
+        assert int(binding_values(mod)[add.args[1]].args[0]) == origin
+    elif not widen:
         assert not calls(mod, "tl.vmi.vcvt")
 
 

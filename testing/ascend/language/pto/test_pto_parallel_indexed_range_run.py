@@ -1,12 +1,13 @@
-"""NPU numerics for B16 offsets generated in their proven uint16 range."""
+"""NPU numerics for direct and rebased element offsets."""
 
 import pytest
 import torch
 
 from test_pto_parallel_gather_scatter_run import _run, npu as _npu
 from test_pto_parallel_indexed_range import (
-    AFFINE_B16_SCATTER_CASES,
-    affine_b16_scatter_kernel,
+    AFFINE_SCATTER_CASES,
+    REVERSE_SCATTER_CASES,
+    affine_scatter_kernel,
     b16_transposed_index_kernel,
     block_coordinate_b16_scatter,
 )
@@ -35,15 +36,15 @@ def test_b16_transposed_index_numerics(force_scatter, npu):
 
 
 @pytest.mark.pto
-@pytest.mark.parametrize("extent,stride,origin,output_size", AFFINE_B16_SCATTER_CASES)
-def test_affine_b16_scatter_numerics(extent, stride, origin, output_size, npu):
-    source = (torch.arange(256, dtype=torch.float32) % 113 - 56).to(torch.float16)
-    output = torch.full((output_size,), 211, dtype=torch.float16)
+@pytest.mark.parametrize("dtype,extent,stride,origin,output_size", AFFINE_SCATTER_CASES + REVERSE_SCATTER_CASES)
+def test_affine_scatter_numerics(dtype, extent, stride, origin, output_size, npu):
+    source = (torch.arange(256) % 113 - 56).to(getattr(torch, dtype))
+    output = torch.full((output_size,), 111, dtype=source.dtype)
     expected = output.clone()
     expected[torch.arange(extent) * stride + origin] = source[:extent]
     _run(
-        f"affine_b16_range_{extent}_{stride}_{origin}",
-        affine_b16_scatter_kernel(extent, stride, origin, output_size),
+        f"affine_{dtype}_{extent}_{stride}_{origin}_{output_size}",
+        affine_scatter_kernel(dtype, extent, stride, origin, output_size),
         [source, output],
         expected,
         npu,
